@@ -42,6 +42,11 @@
         getTitleCandidateEntries,
         getMarketPricingEvidence,
         formatProvenanceClassification,
+        formatPhotoSourceLabel,
+        isFieldUncertain,
+        getPhotoTagReadings,
+        getVisibleConditionIssues,
+        getUncertainFieldAlerts,
         combinePatchMaps,
         mergePolledItemsWithPending,
         findFirstMissingFieldTarget,
@@ -778,24 +783,94 @@
         await loadCategoryAspects(suggestion.categoryId);
     }
 
+    const ASPECT_FIELD_MAP = {
+        brand: "brand",
+        model: "model",
+        size: "size",
+        color: "color",
+        department: "dept",
+        type: "type",
+        style: "style",
+        theme: "theme",
+        material: "mat",
+        pattern: "pat",
+        "sleeve length": "slv",
+        neckline: "nk",
+        season: "sea",
+        occasion: "occ",
+        "size type": "st",
+        vintage: "vin",
+        "country/region of manufacture": "madeIn",
+    };
+
+    function aspectCanonicalField(aspectName) {
+        return ASPECT_FIELD_MAP[String(aspectName || "").trim().toLowerCase()] || "";
+    }
+
+    function getFieldSourceInfo(item, fieldName) {
+        const prov =
+            item?.provenance?.[fieldName] ||
+            item?.listing?.fieldEvidence?.[fieldName] ||
+            null;
+        return {
+            uncertain: isFieldUncertain(prov),
+            photoLabel: formatPhotoSourceLabel(prov, item?.photos || []),
+            confirmed: Boolean(prov?.sellerConfirmed || item?.sellerConfirmed),
+        };
+    }
+
+    $: uncertainAlerts = inspectingItem ? getUncertainFieldAlerts(inspectingItem) : [];
+    $: tagReadings = inspectingItem ? getPhotoTagReadings(inspectingItem) : [];
+    $: conditionIssues = inspectingItem ? getVisibleConditionIssues(inspectingItem) : [];
+    $: matSource = inspectingItem ? getFieldSourceInfo(inspectingItem, "mat") : { uncertain: false, photoLabel: "", confirmed: false };
+    $: brandSource = inspectingItem ? getFieldSourceInfo(inspectingItem, "brand") : { uncertain: false, photoLabel: "", confirmed: false };
+    $: sizeSource = inspectingItem ? getFieldSourceInfo(inspectingItem, "size") : { uncertain: false, photoLabel: "", confirmed: false };
+
+    function confirmSuggestedField(item, fieldName) {
+        if (!item || !fieldName) return;
+        const nextProv = { ...(item.provenance || {}) };
+        const aliases =
+            fieldName === "condition" || fieldName === "cid"
+                ? ["cid", "condition"]
+                : fieldName === "cat" || fieldName === "categoryName"
+                  ? ["cat", "categoryName"]
+                  : [fieldName];
+        for (const target of aliases) {
+            nextProv[target] = {
+                ...(typeof nextProv[target] === "object" && nextProv[target] ? nextProv[target] : {}),
+                sellerConfirmed: true,
+                uncertain: false,
+                needsConfirmation: false,
+            };
+        }
+        item.provenance = nextProv;
+        if (item.listing?.fieldEvidence?.[fieldName]) {
+            item.listing.fieldEvidence = {
+                ...item.listing.fieldEvidence,
+                [fieldName]: {
+                    ...item.listing.fieldEvidence[fieldName],
+                    uncertain: false,
+                    needsConfirmation: false,
+                    sellerConfirmed: true,
+                },
+            };
+        }
+        if (Array.isArray(item.listing?.uncertainFields)) {
+            const aliasSet = new Set(aliases);
+            item.listing.uncertainFields = item.listing.uncertainFields.filter(
+                (u) => !aliasSet.has(String(u?.field || "")),
+            );
+        }
+        handleInlineEdit(item, "confirmField", fieldName);
+    }
+
     function getAspectValue(item, aspectName) {
         if (!item?.listing) return "";
         const specifics = item.listing.itemSpecifics || {};
         for (const [k, v] of Object.entries(specifics)) {
             if (k.toLowerCase() === aspectName.toLowerCase()) return v;
         }
-        const aliases = {
-            brand: "brand",
-            size: "size",
-            color: "color",
-            department: "dept",
-            type: "type",
-            style: "style",
-            material: "mat",
-            pattern: "pat",
-            "country/region of manufacture": "madeIn",
-        };
-        const canonicalKey = aliases[aspectName.toLowerCase()];
+        const canonicalKey = aspectCanonicalField(aspectName);
         if (canonicalKey && item.listing[canonicalKey]) {
             return item.listing[canonicalKey];
         }
@@ -807,18 +882,7 @@
         specifics[aspectName] = value;
         handleInlineEdit(item, "itemSpecifics", specifics);
 
-        const aliases = {
-            brand: "brand",
-            size: "size",
-            color: "color",
-            department: "dept",
-            type: "type",
-            style: "style",
-            material: "mat",
-            pattern: "pat",
-            "country/region of manufacture": "madeIn",
-        };
-        const canonicalKey = aliases[aspectName.toLowerCase()];
+        const canonicalKey = aspectCanonicalField(aspectName);
         if (canonicalKey) {
             handleInlineEdit(
                 item,
@@ -865,9 +929,13 @@
 
     function getAspectProvenance(item, aspect) {
         const val = getAspectValue(item, aspect.name);
+        const mappedField = aspectCanonicalField(aspect.name);
         const prov =
             item.provenance?.[aspect.name] ||
             item.provenance?.[aspect.name.toLowerCase()] ||
+            (mappedField
+                ? item.provenance?.[mappedField] || item.listing?.fieldEvidence?.[mappedField]
+                : null) ||
             {};
         if (prov.sellerConfirmed || item.sellerConfirmed) {
             return {
@@ -891,6 +959,19 @@
             return {
                 label: "Optional",
                 color: "bg-gray-100 text-gray-500 border-gray-200",
+            };
+        }
+        const photoRef = formatPhotoSourceLabel(prov, item.photos || []);
+        if (isFieldUncertain(prov)) {
+            return {
+                label: photoRef ? `Uncertain · ${photoRef}` : "Uncertain — confirm",
+                color: "bg-amber-100 text-amber-900 border-amber-300 font-semibold",
+            };
+        }
+        if (photoRef) {
+            return {
+                label: photoRef,
+                color: "bg-blue-100 text-blue-800 border-blue-300",
             };
         }
         if (prov.source === "photo") {
@@ -3989,6 +4070,46 @@
                         </p>
                     </div>
 
+                    {#if uncertainAlerts.length > 0}
+                        <div class="inspector-section uncertainty-alert-panel">
+                            <div class="evidence-chip-row mb-2">
+                                <h4 class="inspector-section-title mb-0 text-amber-950">
+                                    Needs Seller Confirmation ({uncertainAlerts.length})
+                                </h4>
+                                <span class="uncertain-chip">Verify against photos</span>
+                            </div>
+                            <div class="space-y-2">
+                                {#each uncertainAlerts as alert}
+                                    <div class="uncertainty-alert-card">
+                                        <div class="evidence-chip-row">
+                                            <span class="text-xs font-bold text-slate-800">
+                                                {alert.label}: {alert.value || "Missing"}
+                                            </span>
+                                            {#if alert.alternativeValue}
+                                                <span class="uncertain-chip">
+                                                    Alt: {alert.alternativeValue}
+                                                </span>
+                                            {/if}
+                                            {#if alert.photoLabel}
+                                                <span class="photo-source-chip">{alert.photoLabel}</span>
+                                            {/if}
+                                        </div>
+                                        <div class="flex items-center justify-between gap-2 mt-1 flex-wrap">
+                                            <span class="text-[11px] text-amber-900">{alert.reason}</span>
+                                            <button
+                                                type="button"
+                                                class="text-[11px] px-2 py-0.5 rounded bg-amber-900 text-white font-semibold"
+                                                on:click={() => confirmSuggestedField(inspectingItem, alert.field)}
+                                            >
+                                                Confirm
+                                            </button>
+                                        </div>
+                                    </div>
+                                {/each}
+                            </div>
+                        </div>
+                    {/if}
+
                     <!-- Observed Physical Facts Section (Priority 2) -->
                     <div class="inspector-section bg-slate-50/70 border border-slate-200 rounded-lg p-3">
                         <div class="flex items-center justify-between mb-2">
@@ -4018,13 +4139,59 @@
                                     handleInlineEdit(inspectingItem, "confirmField", "labelOcr");
                                 }}
                             ></textarea>
+                            {#if tagReadings.length > 0}
+                                <div class="mt-2 space-y-1.5">
+                                    <span class="text-[10px] font-bold uppercase tracking-wide text-slate-600 block">
+                                        Readable Tags &amp; Labels ({tagReadings.length})
+                                    </span>
+                                    {#each tagReadings as reading}
+                                        <div class="tag-reading-card">
+                                            <div class="evidence-chip-row mb-1">
+                                                <span class="text-[10px] font-bold uppercase text-slate-700">
+                                                    {reading.tagType}
+                                                </span>
+                                                {#if reading.photoLabel}
+                                                    <span class="photo-source-chip">{reading.photoLabel}</span>
+                                                {/if}
+                                                {#if reading.uncertain}
+                                                    <span class="uncertain-chip">Uncertain · {reading.readability}</span>
+                                                {/if}
+                                            </div>
+                                            <div class="text-[11px] font-mono text-slate-800 break-words">
+                                                {reading.rawText}
+                                            </div>
+                                            {#if Object.keys(reading.extractedFields || {}).length > 0}
+                                                <div class="evidence-chip-row mt-1">
+                                                    {#each Object.entries(reading.extractedFields) as [extKey, extVal]}
+                                                        <span class="photo-source-chip">{extKey}: {extVal}</span>
+                                                    {/each}
+                                                </div>
+                                            {/if}
+                                        </div>
+                                    {/each}
+                                </div>
+                            {/if}
                         </div>
 
                         <!-- Visible Materials & Construction -->
                         <div class="mb-2.5">
-                            <label class="block text-xs font-semibold text-slate-700 mb-0.5">
-                                Visible Materials & Construction
-                            </label>
+                            <div class="evidence-chip-row mb-0.5">
+                                <label class="block text-xs font-semibold text-slate-700">
+                                    Visible Materials & Construction
+                                </label>
+                                {#if matSource.photoLabel}
+                                    <span class="photo-source-chip">{matSource.photoLabel}</span>
+                                {/if}
+                                {#if matSource.uncertain}
+                                    <button
+                                        type="button"
+                                        class="uncertain-chip"
+                                        on:click={() => confirmSuggestedField(inspectingItem, "mat")}
+                                    >
+                                        Uncertain · Confirm
+                                    </button>
+                                {/if}
+                            </div>
                             <input
                                 type="text"
                                 class="w-full text-xs p-1.5 border rounded bg-white text-slate-800"
@@ -4075,6 +4242,27 @@
                                     handleInlineEdit(inspectingItem, "confirmField", "cnote");
                                 }}
                             ></textarea>
+                            {#if conditionIssues.length > 0}
+                                <div class="mt-2 space-y-1.5">
+                                    <span class="text-[10px] font-bold uppercase tracking-wide text-slate-600 block">
+                                        Visible Condition Issues ({conditionIssues.length})
+                                    </span>
+                                    {#each conditionIssues as issue}
+                                        <div class="condition-issue-card">
+                                            <div class="evidence-chip-row mb-0.5">
+                                                <span class="severity-pill">{issue.severity}</span>
+                                                {#if issue.location}
+                                                    <span class="text-[10px] font-semibold text-slate-600">{issue.location}</span>
+                                                {/if}
+                                                {#if issue.photoLabel}
+                                                    <span class="photo-source-chip">{issue.photoLabel}</span>
+                                                {/if}
+                                            </div>
+                                            <div class="text-[11px] text-slate-800">{issue.issue}</div>
+                                        </div>
+                                    {/each}
+                                </div>
+                            {/if}
                         </div>
                     </div>
 
@@ -4094,17 +4282,25 @@
 
                         <!-- Brand Inference -->
                         <div class="mb-2.5">
-                            <div class="flex items-center justify-between mb-0.5">
-                                <label class="text-xs font-semibold text-slate-700">
-                                    Likely Brand / Maker
-                                </label>
+                            <div class="flex items-center justify-between mb-0.5 gap-1 flex-wrap">
+                                <div class="evidence-chip-row">
+                                    <label class="text-xs font-semibold text-slate-700">
+                                        Likely Brand / Maker
+                                    </label>
+                                    {#if brandSource.photoLabel}
+                                        <span class="photo-source-chip">{brandSource.photoLabel}</span>
+                                    {/if}
+                                    {#if brandSource.uncertain}
+                                        <span class="uncertain-chip">Uncertain</span>
+                                    {/if}
+                                </div>
                                 {#if inspectingItem.sellerConfirmed || inspectingItem.provenance?.brand?.sellerConfirmed}
                                     <span class="text-[10px] text-emerald-700 font-bold">✓ Confirmed</span>
                                 {:else}
                                     <button
                                         type="button"
                                         class="text-[10px] text-blue-600 font-bold hover:underline"
-                                        on:click={() => handleInlineEdit(inspectingItem, "confirmField", "brand")}
+                                        on:click={() => confirmSuggestedField(inspectingItem, "brand")}
                                     >
                                         Confirm Brand
                                     </button>
@@ -4125,12 +4321,28 @@
 
                         <!-- Size Input -->
                         <div class="mb-2.5">
-                            <div class="flex items-center justify-between mb-0.5">
-                                <label for="inspector-size-input" class="text-xs font-semibold text-slate-700">
-                                    Size
-                                </label>
+                            <div class="flex items-center justify-between mb-0.5 gap-1 flex-wrap">
+                                <div class="evidence-chip-row">
+                                    <label for="inspector-size-input" class="text-xs font-semibold text-slate-700">
+                                        Size
+                                    </label>
+                                    {#if sizeSource.photoLabel}
+                                        <span class="photo-source-chip">{sizeSource.photoLabel}</span>
+                                    {/if}
+                                    {#if sizeSource.uncertain}
+                                        <span class="uncertain-chip">Uncertain</span>
+                                    {/if}
+                                </div>
                                 {#if inspectingItem.provenance?.size?.sellerConfirmed}
                                     <span class="text-[10px] text-emerald-700 font-bold">✓ Confirmed</span>
+                                {:else}
+                                    <button
+                                        type="button"
+                                        class="text-[10px] text-blue-600 font-bold hover:underline"
+                                        on:click={() => confirmSuggestedField(inspectingItem, "size")}
+                                    >
+                                        Confirm Size
+                                    </button>
                                 {/if}
                             </div>
                             <input
@@ -7152,6 +7364,74 @@
     .action-btn-secondary-export:disabled {
         opacity: 0.5;
         cursor: not-allowed;
+    }
+
+    .evidence-chip-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 4px;
+        min-width: 0;
+    }
+
+    .photo-source-chip {
+        display: inline-block;
+        max-width: 100%;
+        font-size: 10px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: #eff6ff;
+        color: #1d4ed8;
+        border: 1px solid #bfdbfe;
+        overflow-wrap: anywhere;
+    }
+
+    .uncertain-chip {
+        display: inline-block;
+        max-width: 100%;
+        font-size: 10px;
+        font-weight: 700;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: #fef3c7;
+        color: #92400e;
+        border: 1px solid #fcd34d;
+        overflow-wrap: anywhere;
+    }
+
+    .uncertainty-alert-panel {
+        background: #fffbeb;
+        border: 1px solid #fcd34d;
+        border-radius: 8px;
+        padding: 10px 12px;
+        min-width: 0;
+    }
+
+    .uncertainty-alert-card,
+    .tag-reading-card,
+    .condition-issue-card {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 6px;
+        padding: 6px 8px;
+        min-width: 0;
+        overflow-wrap: anywhere;
+    }
+
+    .uncertainty-alert-card {
+        border-color: #fde68a;
+    }
+
+    .severity-pill {
+        display: inline-block;
+        font-size: 9px;
+        font-weight: 800;
+        text-transform: uppercase;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: #fee2e2;
+        color: #991b1b;
     }
 
     /* Mobile Workspace Responsive Layout (320px, 375px, 390px, 430px) */

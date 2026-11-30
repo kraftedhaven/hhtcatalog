@@ -14,7 +14,17 @@ import requests
 from PIL import Image, UnidentifiedImageError
 
 from .ebay_pricing import enrich_with_ebay_active_pricing
-from .evidence import normalize_evidence
+from .evidence import has_confirmed_value, normalize_evidence
+from .garment_photo_analysis import (
+    build_grouped_garment_prompt,
+    build_photo_manifest,
+    build_tag_condition_focus_prompt,
+    merge_focus_pass_into_listing,
+    normalize_grouped_photo_analysis,
+    prepare_focus_image_data_url,
+    select_photos_for_focus_pass,
+    select_photos_for_primary_pass,
+)
 from .schema import normalize_listing, parse_model_json
 from .title_optimizer import optimize_title
 
@@ -128,6 +138,9 @@ class UploadedImage:
     data: bytes
     mime_type: str
     filename: str = "image.jpg"
+    photo_id: str = ""
+    position: int = 0
+    is_cover: bool = False
 
     @property
     def data_url(self) -> str:
@@ -193,7 +206,13 @@ def analyze_images(images: list[UploadedImage], context: dict[str, Any] | None =
                     category="malformed_json",
                     retryable=False,
                 ) from exc
-            normalized = normalize_listing(parsed)
+            grouped = normalize_grouped_photo_analysis(
+                parsed,
+                compact_images,
+                analyzed_indices=context.get("analyzed_photo_indices"),
+            )
+            merged_raw = _merge_grouped_raw_fields(parsed, grouped)
+            normalized = normalize_listing(merged_raw)
             result = normalized if context.get("skip_active_pricing") else enrich_with_ebay_active_pricing(
                 normalized, timeout=min(5.0, _request_timeout(context))
             )
@@ -206,11 +225,7 @@ def analyze_images(images: list[UploadedImage], context: dict[str, Any] | None =
                 result["titleOptimized"] = False
             result["titleCandidates"] = title_plan.get("candidates", {})
             result["titleSeoMetadata"] = title_plan.get("seoMetadata", {})
-            result["attributeEvidence"] = normalize_evidence(
-                parsed,
-                source=f"vision:{selected}",
-                default_evidence="Extracted from submitted listing images; seller confirmation required.",
-            )
+            _attach_grouped_analysis_metadata(result, merged_raw, grouped, selected)
             hints = _analysis_hints(context)
             if hints:
                 result["analysisHints"] = hints
@@ -264,6 +279,51 @@ def analyze_images(images: list[UploadedImage], context: dict[str, Any] | None =
     raise ProviderError("Configured vision provider failed. No demo listing was generated.", 502, failures)
 
 
+def _merge_grouped_raw_fields(parsed: dict[str, Any], grouped: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(parsed)
+    for key in ("size", "mat", "madeIn", "serialNumber", "cnote"):
+        if not has_confirmed_value(merged.get(key)) and has_confirmed_value(grouped.get(key)):
+            merged[key] = grouped[key]
+    if isinstance(grouped.get("itemSpecifics"), dict) and grouped["itemSpecifics"]:
+        existing_specs = merged.get("itemSpecifics") if isinstance(merged.get("itemSpecifics"), dict) else {}
+        merged["itemSpecifics"] = {**grouped["itemSpecifics"], **existing_specs}
+    return merged
+
+
+def _attach_grouped_analysis_metadata(
+    result: dict[str, Any],
+    merged_raw: dict[str, Any],
+    grouped: dict[str, Any],
+    selected: str,
+) -> None:
+    for key in (
+        "tagReadings",
+        "conditionIssues",
+        "photoRoles",
+        "fieldEvidence",
+        "uncertainFields",
+        "needsReview",
+        "photoAnalysisSummary",
+    ):
+        result[key] = grouped.get(key) or ([] if key != "fieldEvidence" and key != "photoAnalysisSummary" else {})
+    if grouped.get("labelOcr"):
+        result["labelOcr"] = grouped["labelOcr"]
+    if grouped.get("cnote") and (
+        not str(result.get("cnote") or "").strip()
+        or str(result.get("cnote") or "").startswith("Needs seller review.")
+    ):
+        result["cnote"] = grouped["cnote"]
+    if isinstance(grouped.get("itemSpecifics"), dict) and grouped["itemSpecifics"]:
+        existing_specs = result.get("itemSpecifics") if isinstance(result.get("itemSpecifics"), dict) else {}
+        result["itemSpecifics"] = {**grouped["itemSpecifics"], **existing_specs}
+    result["attributeEvidence"] = normalize_evidence(
+        merged_raw,
+        source=f"vision:{selected}",
+        default_evidence="Extracted from submitted listing images; seller confirmation required.",
+        field_evidence=grouped.get("fieldEvidence"),
+    )
+
+
 def vision_result_cache_key(images: list[UploadedImage], context: dict[str, Any]) -> str:
     digest = hashlib.sha256()
     for image in images:
@@ -273,7 +333,11 @@ def vision_result_cache_key(images: list[UploadedImage], context: dict[str, Any]
         "model": _groq_model(),
         "hints": _analysis_hints(context),
         "seller": context.get("seller_defaults") or {},
-        "promptVersion": 1,
+        "photos": [
+            (image.photo_id, image.filename, image.position, image.is_cover)
+            for image in images
+        ],
+        "promptVersion": 2,
     }
     digest.update(json.dumps(cache_context, sort_keys=True, default=str).encode("utf-8"))
     return digest.hexdigest()
@@ -312,11 +376,19 @@ def audit_listing_with_nvidia(
     images: list[UploadedImage], listing: dict[str, Any] | None = None, timeout_seconds: int = 8
 ) -> dict[str, Any]:
     started_at = time.monotonic()
+    selected_images, selected_manifest = select_photos_for_primary_pass(images, 2)
+    manifest_text = "\n".join(
+        f"- Photo #{m['photoIndex']}: {m['filename']} ({m['roleHint']})"
+        for m in selected_manifest
+    )
     prompt = (
         "Independently inspect the photos for additional listing evidence that a first-pass item listing may miss. "
+        f"Supplied photos:\n{manifest_text}\n"
         "Return JSON only with exactly: "
-        "observations (array of {field, value, evidence}), visibleFlaws (array of strings), "
-        "tagText (array of strings). Include only fields that are clearly visible and useful, "
+        "observations (array of {field, value, photoIndex, sourceType, confidence, uncertain, evidence}), "
+        "visibleFlaws (array of strings or {issue, severity, location, photoIndex, evidence}), "
+        "tagText (array of strings or {photoIndex, tagType, rawText, readability, confidence, uncertain}). "
+        "Cite the exact 1-based photoIndex above. Include only fields that are clearly visible and useful, "
         "readable tag/label wording, and visible wear or damage. Do not infer hidden facts, "
         "write a replacement listing, or repeat observations without specific image evidence. "
         + (f" Compare against this first-pass listing: {json.dumps(listing, ensure_ascii=True, default=str)[:5000]}" if listing else "")
@@ -328,30 +400,110 @@ def audit_listing_with_nvidia(
         "deadline": deadline,
         "audit_prompt": prompt,
         "nvidia_audit_only": True,
+        "photo_manifest": selected_manifest,
     }
-    parsed = parse_model_json(_nvidia(images[:2], context))
+    parsed = parse_model_json(_nvidia(selected_images, context))
     return {
         "providerSeconds": round(time.monotonic() - started_at, 3),
-        "observations": _audit_entries(parsed.get("observations"), ("field", "value", "evidence")),
+        "observations": _audit_entries(parsed.get("observations"), ("field", "value", "evidence", "photoIndex", "sourceType", "confidence", "uncertain")),
         "visibleFlaws": _audit_strings(parsed.get("visibleFlaws")),
         "tagText": _audit_strings(parsed.get("tagText")),
+        "rawVisibleFlaws": parsed.get("visibleFlaws") if isinstance(parsed.get("visibleFlaws"), list) else [],
+        "rawTagText": parsed.get("tagText") if isinstance(parsed.get("tagText"), list) else [],
     }
 
 
-def _audit_entries(value: Any, keys: tuple[str, ...]) -> list[dict[str, str]]:
+def run_tag_and_condition_focus_pass(
+    images: list[UploadedImage],
+    first_pass_listing: dict[str, Any],
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Run a second hosted-vision pass on skipped, tag, or detail photos when warranted."""
+    if not images or not isinstance(first_pass_listing, dict):
+        return None
+    ctx = dict(context or {})
+    if _remaining_seconds(ctx) < 6:
+        return None
+    summary = first_pass_listing.get("photoAnalysisSummary") if isinstance(first_pass_listing.get("photoAnalysisSummary"), dict) else {}
+    already = {int(i) for i in (summary.get("analyzedPhotoIndices") or []) if str(i).isdigit()}
+    focus_images, focus_manifest = select_photos_for_focus_pass(
+        images, first_pass_listing, max_images=3, already_indices=already
+    )
+    if not focus_images:
+        return None
+
+    try:
+        plan = _provider_plan(ctx)
+    except ProviderError:
+        return None
+    if not plan:
+        return None
+
+    focus_ctx = {
+        **ctx,
+        "photo_manifest": focus_manifest,
+        "custom_prompt": build_tag_condition_focus_prompt(focus_manifest, first_pass_listing),
+        "use_focus_image_prep": True,
+        "skip_primary_photo_reselect": True,
+    }
+    try:
+        raw = plan["caller"](focus_images, focus_ctx)
+        parsed = parse_model_json(raw)
+    except Exception:
+        return None
+
+    merged = merge_focus_pass_into_listing(
+        dict(first_pass_listing),
+        parsed,
+        images,
+        pass_name=f"tag_condition_focus:{plan['selected']}",
+        focus_indices=[m["photoIndex"] for m in focus_manifest],
+    )
+    merged["attributeEvidence"] = normalize_evidence(
+        merged,
+        source=f"vision:{plan['selected']}",
+        default_evidence="Observed in focused tag & condition photo pass; verify before approval.",
+        field_evidence=merged.get("fieldEvidence"),
+    )
+    return merged
+
+
+def _audit_entries(value: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
-    return [
-        {key: str(entry.get(key) or "")[:300] for key in keys}
-        for entry in value[:30]
-        if isinstance(entry, dict) and str(entry.get("field") or "").strip()
-    ]
+    entries: list[dict[str, Any]] = []
+    for entry in value[:30]:
+        if not isinstance(entry, dict) or not str(entry.get("field") or "").strip():
+            continue
+        item: dict[str, Any] = {}
+        for key in keys:
+            raw_val = entry.get(key)
+            if raw_val in (None, ""):
+                continue
+            if isinstance(raw_val, (bool, int)):
+                item[key] = raw_val
+            else:
+                item[key] = str(raw_val)[:300]
+        for base_k in ("field", "value", "evidence"):
+            item.setdefault(base_k, "")
+        entries.append(item)
+    return entries
 
 
 def _audit_strings(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
-    return list(dict.fromkeys(str(entry).strip()[:300] for entry in value if str(entry).strip()))[:30]
+    out: list[str] = []
+    for entry in value:
+        if isinstance(entry, dict):
+            text = str(entry.get("rawText") or entry.get("issue") or entry.get("evidence") or "").strip()[:300]
+        else:
+            text = str(entry).strip()[:300]
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= 30:
+            break
+    return out
 
 
 def _has_remaining_alternate(plan: dict[str, Any], context: dict[str, Any]) -> bool:
@@ -451,6 +603,34 @@ def _provider_plan(context: dict[str, Any] | None = None):
     }
 
 
+def _select_provider_photos(
+    images: list[UploadedImage], max_images: int, context: dict[str, Any]
+) -> list[UploadedImage]:
+    if context.get("skip_primary_photo_reselect"):
+        selected = images[:max_images]
+        manifest = context.get("photo_manifest") or build_photo_manifest(selected)
+    else:
+        selected, manifest = select_photos_for_primary_pass(images, max_images)
+        context["photo_manifest"] = manifest
+    context["analyzed_photo_indices"] = [int(entry["photoIndex"]) for entry in manifest]
+    return selected
+
+
+def _encode_provider_image(
+    image: UploadedImage,
+    context: dict[str, Any],
+    *,
+    max_edge: int = ZAI_IMAGE_MAX_EDGE,
+    quality: int = ZAI_IMAGE_QUALITY,
+    allow_raw: bool = False,
+) -> str:
+    if context.get("use_focus_image_prep"):
+        return prepare_focus_image_data_url(image, max_edge=1280, quality=85)
+    if allow_raw:
+        return image.data_url
+    return _compressed_data_url(image, max_edge, quality)
+
+
 def _zai(images: list[UploadedImage], context: dict[str, Any]) -> str:
     model = _zai_model()
     if not _looks_like_vision_model(model):
@@ -462,7 +642,7 @@ def _zai(images: list[UploadedImage], context: dict[str, Any]) -> str:
             category="non_vision_model",
             retryable=False,
         )
-    images = images[:MAX_ZAI_IMAGES]
+    images = _select_provider_photos(images, MAX_ZAI_IMAGES, context)
     acquired = ZAI_REQUEST_LOCK.acquire(timeout=_zai_lock_timeout(context))
     if not acquired:
         raise ProviderError(
@@ -487,7 +667,7 @@ def _zai(images: list[UploadedImage], context: dict[str, Any]) -> str:
 
 
 def _zai_once(images: list[UploadedImage], context: dict[str, Any], model: str, max_edge: int, quality: int) -> str:
-    content = [{"type": "image_url", "image_url": {"url": _compressed_data_url(image, max_edge, quality)}} for image in images]
+    content = [{"type": "image_url", "image_url": {"url": _encode_provider_image(image, context, max_edge=max_edge, quality=quality)}} for image in images]
     content.append({"type": "text", "text": _zai_prompt(context)})
     payload = {
         "model": model,
@@ -507,8 +687,9 @@ def _openrouter(images: list[UploadedImage], context: dict[str, Any]) -> str:
     model = configured_model or "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
     if model == "openrouter/free":
         model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+    selected_images = _select_provider_photos(images, MAX_PROVIDER_IMAGES, context)
     content = [{"type": "text", "text": _prompt(context)}]
-    content.extend({"type": "image_url", "image_url": {"url": image.data_url}} for image in images)
+    content.extend({"type": "image_url", "image_url": {"url": _encode_provider_image(image, context, allow_raw=True)}} for image in selected_images)
     response = requests.post(
         "https://openrouter.ai/api/v1/chat/completions",
         headers={
@@ -531,8 +712,9 @@ def _openrouter(images: list[UploadedImage], context: dict[str, Any]) -> str:
 
 def _groq(images: list[UploadedImage], context: dict[str, Any]) -> str:
     model = _groq_model()
+    selected_images = _select_provider_photos(images, MAX_GROQ_IMAGES, context)
     content = [{"type": "text", "text": _groq_prompt(context)}]
-    content.extend({"type": "image_url", "image_url": {"url": _compressed_data_url(image)}} for image in images[:MAX_GROQ_IMAGES])
+    content.extend({"type": "image_url", "image_url": {"url": _encode_provider_image(image, context)}} for image in selected_images)
     try:
         return _groq_once(model, content, context)
     except ProviderError as exc:
@@ -562,8 +744,11 @@ def _nvidia(images: list[UploadedImage], context: dict[str, Any]) -> str:
     base_url = (os.environ.get("NVIDIA_NIM_BASE_URL") or "https://integrate.api.nvidia.com/v1").rstrip("/")
     if not model:
         raise ProviderError("NVIDIA category model is not configured.", 503, provider="nvidia", category="configuration")
+    selected_images = _select_provider_photos(images, 2, context)
+    max_edge = 896 if context.get("background_worker") or context.get("nvidia_audit_only") else 640
+    quality = 78 if context.get("background_worker") or context.get("nvidia_audit_only") else 70
     content = [{"type": "text", "text": str(context.get("audit_prompt") or _prompt(context))}]
-    content.extend({"type": "image_url", "image_url": {"url": _compressed_data_url(image, max_edge=640, quality=70)}} for image in images[:2])
+    content.extend({"type": "image_url", "image_url": {"url": _encode_provider_image(image, context, max_edge=max_edge, quality=quality)}} for image in selected_images)
     last_error: ProviderError | None = None
     for index, model in enumerate(models):
         payload = _nvidia_payload(model, content)
@@ -710,21 +895,33 @@ def _chat_response(response: requests.Response, provider: str | None = None, mod
 
 
 def _prompt(context: dict[str, Any]) -> str:
+    if context.get("custom_prompt"):
+        return str(context["custom_prompt"])
     defaults = context.get("seller_defaults") or {}
     location = defaults.get("location") or "Kettering, Ohio"
-    return f"{PROMPT}\n{_hint_prompt(context)}Seller location for description: {location}. Keep desc under 700 characters."
+    base = f"{PROMPT}\n{_hint_prompt(context)}Seller location for description: {location}. Keep desc under 700 characters."
+    manifest = context.get("photo_manifest")
+    return build_grouped_garment_prompt(base, manifest) if isinstance(manifest, list) and manifest else base
 
 
 def _zai_prompt(context: dict[str, Any]) -> str:
+    if context.get("custom_prompt"):
+        return str(context["custom_prompt"])
     defaults = context.get("seller_defaults") or {}
     location = defaults.get("location") or "Kettering, Ohio"
-    return f"{ZAI_PROMPT}\n{_hint_prompt(context)}Use only supported eBay category IDs. Seller location: {location}. Keep desc under 700 characters."
+    base = f"{ZAI_PROMPT}\n{_hint_prompt(context)}Use only supported eBay category IDs. Seller location: {location}. Keep desc under 700 characters."
+    manifest = context.get("photo_manifest")
+    return build_grouped_garment_prompt(base, manifest, compact=True) if isinstance(manifest, list) and manifest else base
 
 
 def _groq_prompt(context: dict[str, Any]) -> str:
+    if context.get("custom_prompt"):
+        return str(context["custom_prompt"])
     defaults = context.get("seller_defaults") or {}
     location = defaults.get("location") or "Kettering, Ohio"
-    return f"{ZAI_PROMPT}\n{_hint_prompt(context)}Return valid JSON only. Use supported eBay category IDs. Seller location: {location}. Keep desc under 700 characters."
+    base = f"{ZAI_PROMPT}\n{_hint_prompt(context)}Return valid JSON only. Use supported eBay category IDs. Seller location: {location}. Keep desc under 700 characters."
+    manifest = context.get("photo_manifest")
+    return build_grouped_garment_prompt(base, manifest) if isinstance(manifest, list) and manifest else base
 
 
 def _analysis_hints(context: dict[str, Any]) -> dict[str, str]:

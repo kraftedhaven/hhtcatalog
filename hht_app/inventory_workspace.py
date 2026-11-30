@@ -1137,6 +1137,19 @@ _PRESERVED_ENRICHMENT_KEYS = (
     "itemSpecifics",
     "quantity",
     "notes",
+    "tagReadings",
+    "conditionIssues",
+    "photoRoles",
+    "uncertainFields",
+    "needsReview",
+    "photoAnalysisSummary",
+    "fieldEvidence",
+    "attributeEvidence",
+    "auditDiscrepancies",
+    "auditMissedFields",
+    "auditVisibleFlaws",
+    "auditTagText",
+    "researchClues",
 )
 
 
@@ -1164,6 +1177,41 @@ def _saved_desc_value(listing: dict[str, Any], provenance: dict[str, Any], modif
     if isinstance(desc_prov, dict) and desc_prov.get("sellerConfirmed"):
         return raw_desc
     return raw_desc if raw_desc.strip() else None
+
+
+def _clear_confirmed_uncertainty(
+    listing: dict[str, Any], provenance: dict[str, Any], confirmed_fields: set[str]
+) -> None:
+    if not confirmed_fields:
+        return
+    field_ev = listing.get("fieldEvidence") if isinstance(listing.get("fieldEvidence"), dict) else None
+    for fname in confirmed_fields:
+        entry = provenance.get(fname)
+        if isinstance(entry, dict):
+            entry["uncertain"] = False
+            entry["needsConfirmation"] = False
+        if field_ev and isinstance(field_ev.get(fname), dict):
+            field_ev[fname]["uncertain"] = False
+            field_ev[fname]["needsConfirmation"] = False
+            field_ev[fname]["sellerConfirmed"] = True
+    raw_uncertain = listing.get("uncertainFields")
+    if isinstance(raw_uncertain, list):
+        listing["uncertainFields"] = [
+            item for item in raw_uncertain
+            if isinstance(item, dict) and str(item.get("field") or "") not in confirmed_fields
+        ]
+        summary = listing.get("photoAnalysisSummary")
+        if isinstance(summary, dict):
+            summary["uncertainFieldCount"] = len(listing["uncertainFields"])
+
+
+def _expand_alias_fields(fields: set[str]) -> set[str]:
+    expanded = set(fields)
+    if "cat" in expanded or "categoryName" in expanded:
+        expanded.update({"cat", "categoryName"})
+    if "cid" in expanded or "condition" in expanded:
+        expanded.update({"cid", "condition"})
+    return expanded
 
 
 def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str, Any]:
@@ -1236,15 +1284,11 @@ def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str,
         }
 
     # Handle explicit seller confirmations
+    confirmed_now = _expand_alias_fields(modified_fields)
     confirm_field = patch.get("confirmField")
     if confirm_field:
-        targets = [str(confirm_field)]
-        if confirm_field == "condition":
-            targets.append("cid")
-        elif confirm_field == "cid":
-            targets.append("condition")
-        elif confirm_field == "cat":
-            targets.append("categoryName")
+        targets = _expand_alias_fields({str(confirm_field)})
+        confirmed_now.update(targets)
         for target_field in targets:
             if isinstance(provenance.get(target_field), dict):
                 provenance[target_field]["sellerConfirmed"] = True
@@ -1257,9 +1301,16 @@ def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str,
                 }
 
     if patch.get("confirmAll") is True:
-        for f in provenance.values():
+        for k, f in provenance.items():
             if isinstance(f, dict):
                 f["sellerConfirmed"] = True
+                confirmed_now.add(str(k))
+        if isinstance(listing.get("uncertainFields"), list):
+            for u in listing["uncertainFields"]:
+                if isinstance(u, dict) and u.get("field"):
+                    confirmed_now.add(str(u["field"]))
+
+    _clear_confirmed_uncertainty(listing, provenance, confirmed_now)
 
     # Preserve seller edits before normalization
     seller_edited_title = bool(listing.get("sellerEditedTitle"))
@@ -1545,6 +1596,7 @@ def prepopulate_item_from_analysis(
             listing[k] = v
             if k in provenance and isinstance(provenance[k], dict):
                 provenance[k]["sellerConfirmed"] = True
+        _clear_confirmed_uncertainty(listing, provenance, seller_edited_keys)
 
     listing["analysisStatus"] = "complete"
     listing.pop("analysisError", None)
@@ -1737,6 +1789,9 @@ def start_workspace_analysis(
                         "data": data,
                         "mimeType": "image/jpeg",
                         "filename": str(p.get("originalFilename") or "photo.jpg"),
+                        "photoId": str(p.get("id") or ""),
+                        "position": int(p.get("position") or 0),
+                        "isCover": bool(p.get("isCover")),
                     }
             except Exception as exc:
                 logger.warning("Workspace photo download failed for item %s: %s", item["id"], type(exc).__name__)
@@ -3306,12 +3361,20 @@ def start_persisted_reanalysis(item_id: str, seller_id: str, seller_defaults: di
                 "data": data,
                 "mimeType": str(asset["derivative_mime"]) if asset and asset["derivative_mime"] else "image/jpeg",
                 "filename": str(p.get("originalFilename") or "photo.jpg"),
+                "photoId": str(p.get("id") or ""),
+                "position": int(p.get("position") or 0),
+                "isCover": bool(p.get("isCover")),
             })
 
     if not images:
         raise ValueError("No stored photos are currently accessible for this item.")
 
-    job = start_listing_analysis_job(images, seller_id, seller_defaults or {})
+    merged_defaults = dict(seller_defaults) if isinstance(seller_defaults, dict) else {}
+    merged_defaults.setdefault("workspaceItemId", item_id)
+    clues = (item.get("listing") or {}).get("researchClues")
+    if isinstance(clues, dict) and clues and "analysisHints" not in merged_defaults:
+        merged_defaults["analysisHints"] = clues
+    job = start_listing_analysis_job(images, seller_id, merged_defaults)
     now = _now_iso()
     with connect() as db:
         db.execute(

@@ -47,6 +47,10 @@ from .market_metrics import (
     sold_price_summary,
 )
 from .analysis_contract import canonical_analysis_run
+from .garment_photo_analysis import (
+    build_photo_manifest,
+    merge_focus_pass_into_listing,
+)
 
 logger = logging.getLogger(__name__)
 DB_PATH = os.environ.get("COMMERCE_AGENT_DB", "commerce_agent.sqlite3")
@@ -1283,18 +1287,25 @@ def start_listing_analysis_job(
         raise ValueError("Seller ownership is required for listing analysis.")
     if not isinstance(images, list) or not images or len(images) > 5:
         raise ValueError("Upload one to five photos for one item.")
-    prepared: list[dict[str, str]] = []
+    prepared: list[dict[str, Any]] = []
     total_bytes = 0
     for image in images:
         if not isinstance(image, dict) or not isinstance(image.get("data"), (bytes, bytearray)) or not image.get("data"):
             raise ValueError("Invalid image payload.")
         data = bytes(image["data"])
         total_bytes += len(data)
-        prepared.append({
+        entry: dict[str, Any] = {
             "data": base64.b64encode(data).decode("ascii"),
             "mimeType": str(image.get("mimeType") or "image/jpeg"),
             "filename": str(image.get("filename") or "image.jpg")[:180],
-        })
+        }
+        if image.get("photoId"):
+            entry["photoId"] = str(image["photoId"])[:120]
+        if image.get("position") not in (None, ""):
+            entry["position"] = int(image["position"])
+        if "isCover" in image:
+            entry["isCover"] = bool(image["isCover"])
+        prepared.append(entry)
     if total_bytes > 12 * 1024 * 1024:
         raise ValueError("Analysis photos exceed the 12 MB per-item limit.")
     defaults = seller_defaults if isinstance(seller_defaults, dict) else {}
@@ -1442,6 +1453,7 @@ def run_job(job_id: str) -> dict[str, Any] | None:
                 audit_listing_with_nvidia,
                 cache_vision_result,
                 get_cached_vision_result,
+                run_tag_and_condition_focus_pass,
                 vision_result_cache_key,
             )
 
@@ -1455,11 +1467,27 @@ def run_job(job_id: str) -> dict[str, Any] | None:
                 except (ValueError, TypeError):
                     continue
                 if data:
-                    images.append(UploadedImage(data, str(entry.get("mimeType") or "image/jpeg"), str(entry.get("filename") or "image.jpg")))
+                    raw_pos = entry.get("position")
+                    pos = int(raw_pos) if str(raw_pos if raw_pos is not None else "").lstrip("-").isdigit() else 0
+                    images.append(
+                        UploadedImage(
+                            data,
+                            str(entry.get("mimeType") or "image/jpeg"),
+                            str(entry.get("filename") or "image.jpg"),
+                            photo_id=str(entry.get("photoId") or ""),
+                            position=pos,
+                            is_cover=bool(entry.get("isCover")),
+                        )
+                    )
             if not images:
                 raise ValueError("Listing analysis job did not contain a usable image.")
 
             seller_defaults = payload.get("sellerDefaults") if isinstance(payload.get("sellerDefaults"), dict) else {}
+            analysis_hints = (
+                seller_defaults.get("analysisHints")
+                if isinstance(seller_defaults.get("analysisHints"), dict)
+                else {}
+            )
             context = {
                 "seller_defaults": seller_defaults,
                 "cache_namespace": str(payload.get("cacheNamespace") or ""),
@@ -1468,6 +1496,8 @@ def run_job(job_id: str) -> dict[str, Any] | None:
                 "provider_timeout_seconds": _positive_int(os.environ.get("GROQ_WORKER_PROVIDER_TIMEOUT_SECONDS"), 12, 20),
                 "deadline": time.monotonic() + _positive_int(os.environ.get("GROQ_WORKER_DEADLINE_SECONDS"), 30, 45),
             }
+            if analysis_hints:
+                context["analysis_hints"] = analysis_hints
             cache_key = vision_result_cache_key(images, context)
             cached_listing = get_cached_vision_result(cache_key)
             audit_timeout = _positive_int(os.environ.get("NVIDIA_AUDIT_TIMEOUT_SECONDS"), 8, 12)
@@ -1478,6 +1508,10 @@ def run_job(job_id: str) -> dict[str, Any] | None:
                 listing = cached_listing
                 if listing is None:
                     listing = analyze_images(images, context)
+                    if callable(run_tag_and_condition_focus_pass):
+                        focused = run_tag_and_condition_focus_pass(images, listing, context)
+                        if isinstance(focused, dict):
+                            listing = focused
                     cache_vision_result(cache_key, listing)
                 if not isinstance(listing.get("needsReview"), list):
                     listing["needsReview"] = []
@@ -1501,7 +1535,7 @@ def run_job(job_id: str) -> dict[str, Any] | None:
             try:
                 audit = audit_future.result(timeout=audit_timeout + 3)
                 audit_seconds = audit.get("providerSeconds")
-                listing = _merge_vision_audit(listing, audit)
+                listing = _merge_vision_audit(listing, audit, images=images)
             except FutureTimeout:
                 audit_status = "timeout"
                 listing["needsReview"].append({"field": "NVIDIA audit", "reason": "The second-pass audit timed out; review the Groq result manually."})
@@ -1721,15 +1755,50 @@ def requeue_stale_jobs(max_age_seconds: int = 900) -> int:
 
 
 def _listing_provenance(listing: dict[str, Any]) -> dict[str, str]:
-    metadata = {"attributeEvidence", "analysisHints", "analysisHintFields", "titleCandidates", "titleSeoMetadata", "providerFailures", "photoAssets"}
+    metadata = {
+        "attributeEvidence", "analysisHints", "analysisHintFields", "titleCandidates",
+        "titleSeoMetadata", "providerFailures", "photoAssets", "analysisStatus", "auditStatus",
+    }
+    field_ev = listing.get("fieldEvidence") if isinstance(listing.get("fieldEvidence"), dict) else {}
+    observed_types = {"tag_text", "observed_visual", "measurement", "condition_photo"}
+    out: dict[str, str] = {}
+    for key, value in listing.items():
+        if key in metadata or isinstance(value, (dict, list)):
+            continue
+        fe = field_ev.get(key) if isinstance(field_ev.get(key), dict) else None
+        if not has_confirmed_value(value):
+            out[key] = "Unknown"
+        elif fe and fe.get("uncertain"):
+            out[key] = "Needs review"
+        elif fe and fe.get("sourceType") in observed_types:
+            out[key] = "Known from image"
+        else:
+            out[key] = "Inferred"
+    return out
+
+
+def _resolve_audit_photo_meta(observation: dict[str, Any], by_idx: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    raw_idx = observation.get("photoIndex") or observation.get("sourcePhotoIndex")
+    if raw_idx is None or isinstance(raw_idx, bool):
+        return {}
+    text = str(raw_idx).strip().lstrip("#")
+    if not text.isdigit():
+        return {}
+    meta = by_idx.get(int(text))
+    if not meta:
+        return {}
     return {
-        key: "Unknown" if not has_confirmed_value(value) else "Inferred"
-        for key, value in listing.items()
-        if key not in metadata and not isinstance(value, (dict, list))
+        "sourcePhotoIndex": meta["photoIndex"],
+        "sourcePhotoId": meta.get("photoId") or "",
+        "sourcePhotoFilename": meta.get("filename") or "",
     }
 
 
-def _merge_vision_audit(listing: dict[str, Any], audit: dict[str, Any]) -> dict[str, Any]:
+def _merge_vision_audit(
+    listing: dict[str, Any],
+    audit: dict[str, Any],
+    images: list[Any] | None = None,
+) -> dict[str, Any]:
     aliases = {
         "brand": "brand", "model": "model", "size": "size", "color": "color",
         "department": "dept", "dept": "dept", "type": "type", "style": "style",
@@ -1738,6 +1807,7 @@ def _merge_vision_audit(listing: dict[str, Any], audit: dict[str, Any]) -> dict[
         "sizetype": "st", "vintage": "vin", "madein": "madeIn", "serialnumber": "serialNumber",
         "measurements": "measurements", "condition": "cnote",
     }
+    by_idx = {m["photoIndex"]: m for m in build_photo_manifest(images or [])}
     provenance = listing.setdefault("provenance", _listing_provenance(listing))
     needs_review = listing.setdefault("needsReview", [])
     missed_fields = []
@@ -1749,14 +1819,15 @@ def _merge_vision_audit(listing: dict[str, Any], audit: dict[str, Any]) -> dict[
         evidence = str(observation.get("evidence") or "").strip()
         if not key or not value or not evidence:
             continue
+        photo_meta = _resolve_audit_photo_meta(observation, by_idx)
         current = listing.get(key)
         if not has_confirmed_value(current):
             listing[key] = value
             provenance[key] = "Known from image"
-            missed_fields.append({"field": key, "value": value, "evidence": evidence})
+            missed_fields.append({"field": key, "value": value, "evidence": evidence, **photo_meta})
         elif str(current).strip().casefold() != value.casefold():
             provenance[key] = "Needs review"
-            finding = {"field": key, "groqValue": str(current), "observedValue": value, "evidence": evidence}
+            finding = {"field": key, "groqValue": str(current), "observedValue": value, "evidence": evidence, **photo_meta}
             discrepancies.append(finding)
             needs_review.append({"field": key, "reason": "Groq and NVIDIA disagree; compare both values with the photo.", **finding})
         else:
@@ -1768,11 +1839,21 @@ def _merge_vision_audit(listing: dict[str, Any], audit: dict[str, Any]) -> dict[
     listing["auditMissedFields"] = missed_fields
     listing["auditVisibleFlaws"] = visible_flaws
     listing["auditTagText"] = tag_text
+    if images and any(audit.get(k) for k in ("observations", "rawVisibleFlaws", "rawTagText", "visibleFlaws", "tagText")):
+        focus_payload = {
+            "observations": audit.get("observations") or [],
+            "tagReadings": audit.get("rawTagText") or tag_text or [],
+            "conditionIssues": audit.get("rawVisibleFlaws") or visible_flaws or [],
+        }
+        listing = merge_focus_pass_into_listing(listing, focus_payload, images, pass_name="nvidia_audit")
+        needs_review = listing.setdefault("needsReview", [])
     for flaw in visible_flaws:
         needs_review.append({"field": "condition", "reason": f"NVIDIA observed a visible flaw: {flaw}"})
     if visible_flaws:
         note = "Photo audit observed: " + "; ".join(visible_flaws)
-        listing["cnote"] = (str(listing.get("cnote") or "").strip() + " " + note).strip()[:700]
+        existing_cnote = str(listing.get("cnote") or "").strip()
+        if note.casefold() not in existing_cnote.casefold():
+            listing["cnote"] = (existing_cnote + " " + note).strip()[:700]
     return listing
 
 
@@ -2199,15 +2280,55 @@ def _apply_condition_defaults(
             working[key] = val
 
 
-def _attribute_provenance(ai_val: str, raw_prov_map: dict[str, Any], key: str, now: str) -> dict[str, Any]:
+_PHOTO_EVIDENCE_META_KEYS = (
+    "sourcePhotoId",
+    "sourcePhotoIndex",
+    "sourcePhotoFilename",
+    "photoIndex",
+    "sourceType",
+    "alternativeValue",
+)
+
+
+def _attribute_provenance(
+    ai_val: str,
+    raw_prov_map: dict[str, Any],
+    key: str,
+    now: str,
+    raw_field_evidence: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     raw_prov = raw_prov_map.get(key)
     prov_src = raw_prov.get("source") if isinstance(raw_prov, dict) else (raw_prov or "")
-    is_observed = str(prov_src).strip().casefold() in _OBSERVED_FACT_MARKERS
+    fe = raw_field_evidence.get(key) if isinstance(raw_field_evidence, dict) else None
+    fe = fe if isinstance(fe, dict) else None
+    fe_source_type = str(fe.get("sourceType") or "").strip().casefold() if fe else ""
+    is_observed = (
+        str(prov_src).strip().casefold() in _OBSERVED_FACT_MARKERS
+        or fe_source_type in {"tag_text", "observed_visual", "measurement", "condition_photo"}
+    )
+    uncertain = bool(fe.get("uncertain")) if fe else (str(prov_src).strip().casefold() == "needs review")
     source = "observed_photo_fact" if is_observed else "ai_inference"
-    conf = "high" if is_observed else "medium"
-    ev = f"Observed in item photos: '{ai_val}'" if is_observed else f"AI visual inference: '{ai_val}'"
+    conf = str(fe.get("confidence") or "").strip().casefold() if fe else ""
+    if conf not in {"high", "medium", "low"}:
+        conf = "high" if is_observed else "medium"
+    if uncertain:
+        conf = "low"
+    ev = str(fe.get("evidence") or "").strip() if fe else ""
+    if not ev:
+        ev = f"Observed in item photos: '{ai_val}'" if is_observed else f"AI visual inference: '{ai_val}'"
     legacy = "photo_evidence" if is_observed else "ai_estimate"
-    return _provenance_entry(source, conf, ev, legacy_source=legacy, extra={"timestamp": now})
+    extra: dict[str, Any] = {"timestamp": now}
+    if fe:
+        for meta_key in _PHOTO_EVIDENCE_META_KEYS:
+            if fe.get(meta_key) not in (None, ""):
+                extra[meta_key] = fe[meta_key]
+        if uncertain or fe.get("needsConfirmation"):
+            extra["uncertain"] = bool(uncertain)
+            extra["needsConfirmation"] = bool(fe.get("needsConfirmation", uncertain))
+    elif uncertain:
+        extra["uncertain"] = True
+        extra["needsConfirmation"] = True
+    return _provenance_entry(source, conf, ev, legacy_source=legacy, extra=extra)
 
 
 def _merge_supplemental_text_fields(
@@ -2246,13 +2367,35 @@ def _usable_specific_value(raw_val: Any) -> Any:
     return text if _has_usable_ai_value(text) else None
 
 
+_ASPECT_FIELD_MAP = {
+    "brand": "brand",
+    "model": "model",
+    "type": "type",
+    "style": "style",
+    "theme": "theme",
+    "department": "dept",
+    "size": "size",
+    "color": "color",
+    "material": "mat",
+    "pattern": "pat",
+    "sleeve length": "slv",
+    "neckline": "nk",
+    "season": "sea",
+    "occasion": "occ",
+    "size type": "st",
+    "vintage": "vin",
+    "country/region of manufacture": "madeIn",
+}
+
+
 def _is_specific_confirmed(
     label: str,
     existing_key: str,
     confirmed: set[str],
     provenance: dict[str, Any],
 ) -> bool:
-    for key in (label, existing_key):
+    mapped_field = _ASPECT_FIELD_MAP.get(label.strip().casefold(), "")
+    for key in (label, existing_key, mapped_field):
         if not key:
             continue
         if key in confirmed:
@@ -2330,6 +2473,76 @@ def _merge_attribute_evidence(
         working["attributeEvidence"] = merged_ev
 
 
+def _merge_grouped_photo_metadata(
+    working: dict[str, Any],
+    raw_ai: dict[str, Any],
+    provenance: dict[str, Any],
+    confirmed: set[str],
+    now: str,
+) -> None:
+    """Carry tag OCR, condition issues, photo roles, and field-level photo evidence into working state."""
+    for meta_key in ("tagReadings", "conditionIssues", "photoRoles", "photoAnalysisSummary", "needsReview"):
+        raw_val = raw_ai.get(meta_key)
+        if isinstance(raw_val, (list, dict)) and raw_val:
+            working[meta_key] = raw_val
+
+    raw_fe = raw_ai.get("fieldEvidence")
+    if isinstance(raw_fe, dict) and raw_fe:
+        existing_fe = working.get("fieldEvidence")
+        merged_fe = dict(existing_fe) if isinstance(existing_fe, dict) else {}
+        for fkey, fe_entry in raw_fe.items():
+            if not isinstance(fe_entry, dict):
+                continue
+            if fkey in confirmed:
+                prior = merged_fe.get(fkey) if isinstance(merged_fe.get(fkey), dict) else {}
+                merged_fe[fkey] = {
+                    **prior,
+                    "value": working.get(fkey, fe_entry.get("value")),
+                    "uncertain": False,
+                    "needsConfirmation": False,
+                    "sellerConfirmed": True,
+                }
+            else:
+                merged_fe[fkey] = dict(fe_entry)
+        working["fieldEvidence"] = merged_fe
+
+    raw_uncertain = raw_ai.get("uncertainFields")
+    if isinstance(raw_uncertain, list):
+        filtered = [
+            entry for entry in raw_uncertain
+            if isinstance(entry, dict) and str(entry.get("field") or "") not in confirmed
+        ]
+        working["uncertainFields"] = filtered
+        if isinstance(working.get("photoAnalysisSummary"), dict):
+            working["photoAnalysisSummary"] = {
+                **working["photoAnalysisSummary"],
+                "uncertainFieldCount": len(filtered),
+            }
+
+    for key in list(confirmed):
+        entry = provenance.get(key)
+        if isinstance(entry, dict):
+            entry["sellerConfirmed"] = True
+            entry["uncertain"] = False
+            entry["needsConfirmation"] = False
+
+    if "labelOcr" not in confirmed and isinstance(working.get("tagReadings"), list) and working["tagReadings"]:
+        first_tag = next((t for t in working["tagReadings"] if isinstance(t, dict)), None)
+        if first_tag:
+            extra = {
+                "timestamp": now,
+                "sourceType": "tag_text",
+                **{k: first_tag[k] for k in ("sourcePhotoIndex", "sourcePhotoId", "sourcePhotoFilename") if first_tag.get(k)},
+            }
+            provenance["labelOcr"] = _provenance_entry(
+                "observed_photo_fact",
+                str(first_tag.get("confidence") or "high"),
+                f"Tag text read from photos: {first_tag.get('rawText', '')[:160]}",
+                legacy_source="photo_evidence",
+                extra=extra,
+            )
+
+
 def _merge_visual_attributes(
     working: dict[str, Any],
     raw_ai: dict[str, Any],
@@ -2339,13 +2552,15 @@ def _merge_visual_attributes(
 ) -> None:
     raw_prov = raw_ai.get("provenance")
     raw_prov_map = raw_prov if isinstance(raw_prov, dict) else {}
+    raw_fe = raw_ai.get("fieldEvidence")
+    raw_fe_map = raw_fe if isinstance(raw_fe, dict) else None
     for key in _ATTRIBUTE_EXTRACT_KEYS:
         if key in confirmed:
             continue
         ai_val = str(raw_ai.get(key) or "").strip()
         if _has_usable_ai_value(ai_val):
             working[key] = ai_val
-            provenance[key] = _attribute_provenance(ai_val, raw_prov_map, key, now)
+            provenance[key] = _attribute_provenance(ai_val, raw_prov_map, key, now, raw_field_evidence=raw_fe_map)
         elif _is_missing_field_value(working, key):
             provenance[key] = _provenance_entry(
                 "missing", "none", "Not observed in photos; seller confirmation required.", extra={"timestamp": now}
@@ -2354,6 +2569,7 @@ def _merge_visual_attributes(
     _merge_item_specifics(working, raw_ai, provenance, confirmed)
     _merge_attribute_evidence(working, raw_ai, confirmed)
     _apply_category_defaults(working, raw_ai, provenance, confirmed, now)
+    _merge_grouped_photo_metadata(working, raw_ai, provenance, confirmed, now)
 
 
 def _build_item_specific_recommendations(working: dict[str, Any]) -> list[dict[str, str]]:
@@ -2789,6 +3005,10 @@ def _assemble_commerce_agent_report(
         "evidenceTimestamp": pricing_rec.get("dataFreshness") or now,
         "itemSpecificRecommendations": _build_item_specific_recommendations(working),
         "sellerConfirmedPreserved": sorted(confirmed),
+        "photoAnalysisSummary": working.get("photoAnalysisSummary") or {},
+        "uncertainFields": working.get("uncertainFields") or [],
+        "conditionIssueCount": len(working.get("conditionIssues") or []),
+        "readableTagCount": len(working.get("tagReadings") or []),
     }
 
 
