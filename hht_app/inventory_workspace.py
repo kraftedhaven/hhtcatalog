@@ -1729,7 +1729,8 @@ def queue_workspace_analysis(batch_id: str, seller_id: str, item_ids: list[str],
         for item_id in sorted(set(item_ids)):
             item = db.execute(
                 "SELECT workflow_status, listing_json, analysis_job_id FROM inventory_items "
-                "WHERE id=? AND batch_id=? AND seller_id=?",
+                "WHERE id=? AND batch_id=? AND seller_id=? "
+                "AND EXISTS (SELECT 1 FROM inventory_item_photos p WHERE p.item_id=inventory_items.id)",
                 (item_id, batch_id, seller_id),
             ).fetchone()
             if not item:
