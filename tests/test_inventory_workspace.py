@@ -9,6 +9,7 @@ from unittest import mock
 import app as hht_app
 from hht_app import commerce_agent, inventory_workspace
 from hht_app.ebay_feed import EbayFeedError
+from hht_app.seller_hub_draft_template import export_seller_hub_draft_csv
 
 
 class InventoryWorkspaceTests(unittest.TestCase):
@@ -102,6 +103,79 @@ class InventoryWorkspaceTests(unittest.TestCase):
         self.assertEqual(reloaded["listing"]["price"], "49.99")
         self.assertEqual(reloaded["listing"]["brand"], "Levi's")
         self.assertTrue(reloaded["provenance"]["title"]["sellerConfirmed"])
+
+    def test_mobile_queue_retries_only_failed_items_and_preserves_edits(self):
+        batch = inventory_workspace.create_batch(self.seller_id, name="Mobile queue", grouping_mode="1")
+        inventory_workspace.register_batch_photos(
+            batch["id"], self.seller_id,
+            [{"filename": f"{i}.jpg", "storageUrl": f"https://example.com/{i}.jpg"} for i in range(3)],
+        )
+        first, second, unselected = inventory_workspace.list_batch_items(batch["id"], self.seller_id)
+        inventory_workspace.patch_item(first["id"], self.seller_id, {
+            "title": "Seller title", "cid": "1500", "price": "85.00", "desc": "Seller description",
+        })
+        chosen = [first["id"], second["id"]]
+        queued = inventory_workspace.queue_workspace_analysis(batch["id"], self.seller_id, chosen)
+        self.assertEqual(queued["queuedCount"], 2)
+        self.assertEqual(inventory_workspace.queue_workspace_analysis(batch["id"], self.seller_id, chosen)["queuedCount"], 0)
+
+        def analyze(_images, _context):
+            self.assertEqual(inventory_workspace.get_item(first["id"], self.seller_id)["workflowStatus"], "analysis_running")
+            return {
+                "title": "AI jacket", "cat": "57988", "cid": "3000", "price": "25.00",
+                "desc": "AI description", "pricingRecommendation": {"sampleSize": 4, "recommendedPrice": 25},
+            }
+
+        photo = {"data": b"photo", "mimeType": "image/jpeg", "filename": "photo.jpg"}
+        first_job = inventory_workspace.get_item(first["id"], self.seller_id)["analysisJobId"]
+        second_job = inventory_workspace.get_item(second["id"], self.seller_id)["analysisJobId"]
+        with mock.patch.object(inventory_workspace, "fetch_workspace_analysis_images", return_value=[photo]), mock.patch(
+            "hht_app.providers.analyze_images", side_effect=analyze,
+        ), mock.patch("hht_app.providers.get_cached_vision_result", return_value=None), mock.patch(
+            "hht_app.providers.cache_vision_result",
+        ), mock.patch("hht_app.providers.audit_listing_with_nvidia", return_value={}), mock.patch.object(
+            commerce_agent, "validate_listing", return_value={"status": "unavailable"},
+        ):
+            commerce_agent.run_job(first_job)
+        with mock.patch.object(inventory_workspace, "fetch_workspace_analysis_images", return_value=[]):
+            commerce_agent.run_job(second_job)
+
+        changed = inventory_workspace.get_item(first["id"], self.seller_id)["listing"]
+        self.assertEqual(changed["analysisStatus"], "complete")
+        self.assertEqual(changed["title"], "Seller title")
+        self.assertEqual(changed["cid"], "1500")
+        self.assertEqual(changed["price"], "85.00")
+        self.assertEqual(changed["desc"], "<p>Seller description</p>")
+        self.assertEqual(changed["pricingRecommendation"]["sampleSize"], 4)
+        retry = inventory_workspace.queue_workspace_analysis(
+            batch["id"], self.seller_id, [*chosen, unselected["id"]], retry_failed=True,
+        )
+        self.assertEqual(retry["queuedCount"], 1)
+        self.assertEqual(inventory_workspace.get_item(second["id"], self.seller_id)["analysisJobId"], retry["jobIds"][0])
+        self.assertEqual(inventory_workspace.get_item(first["id"], self.seller_id)["analysisJobId"], first_job)
+        self.assertEqual(inventory_workspace.get_item(unselected["id"], self.seller_id)["workflowStatus"], "grouped")
+
+    def test_draft_preview_matches_submission_and_reports_policy_gaps(self):
+        batch = inventory_workspace.create_batch(self.seller_id, name="Preview", grouping_mode="1")
+        inventory_workspace.register_batch_photos(
+            batch["id"], self.seller_id,
+            [{"filename": "item.jpg", "storageUrl": "https://example.com/item.jpg"}],
+        )
+        item = inventory_workspace.list_batch_items(batch["id"], self.seller_id)[0]
+        saved = inventory_workspace.patch_item(item["id"], self.seller_id, {
+            "title": "Seller jacket", "cat": "57988", "cid": "1500", "price": "25", "desc": "<p>Seller description</p>",
+        })
+        with mock.patch.object(inventory_workspace, "_fetch_export_category_metadata", return_value={}), mock.patch.dict(
+            os.environ, {"EBAY_RETURN_POLICY_ID": "", "EBAY_PAYMENT_POLICY_ID": "internal-policy-id"},
+        ), mock.patch.object(inventory_workspace, "upload_seller_hub_draft_csv") as upload:
+            preview = inventory_workspace.preview_workspace_draft(item["id"], self.seller_id)
+            upload.assert_not_called()
+        self.assertEqual(preview["csv"], export_seller_hub_draft_csv([inventory_workspace._build_submission_snapshot(saved)]))
+        self.assertEqual(dict(preview["fields"])["Description"], "<p>Seller description</p>")
+        self.assertIn("EBAY_RETURN_POLICY_ID", {policy["setting"] for policy in preview["missingPolicies"]})
+        self.assertNotIn("internal-policy-id", json.dumps(preview))
+        with self.assertRaises(KeyError):
+            inventory_workspace.preview_workspace_draft(item["id"], str(uuid.uuid4()))
 
     def test_ai_prepopulation_and_preservation_of_seller_edits(self):
         batch = inventory_workspace.create_batch(self.seller_id, name="AI Batch", grouping_mode="1")

@@ -1405,8 +1405,8 @@ def run_job(job_id: str) -> dict[str, Any] | None:
         ).strip()
         if kind == "listing_analysis" and workspace_item_id and row["seller_id"]:
             db.execute(
-                "UPDATE inventory_items SET workflow_status='analysis_running', updated_at=? WHERE id=? AND seller_id=? AND workflow_status='analysis_queued'",
-                (utc_now(), workspace_item_id, str(row["seller_id"])),
+                "UPDATE inventory_items SET workflow_status='analysis_running', updated_at=? WHERE id=? AND seller_id=? AND analysis_job_id=? AND workflow_status IN ('analysis_queued','analysis_running')",
+                (utc_now(), workspace_item_id, str(row["seller_id"]), job_id),
             )
     try:
         if kind == "active_import":
@@ -1449,6 +1449,18 @@ def run_job(job_id: str) -> dict[str, Any] | None:
                     continue
                 if data:
                     images.append(UploadedImage(data, str(entry.get("mimeType") or "image/jpeg"), str(entry.get("filename") or "image.jpg")))
+            if payload.get("useWorkspacePhotos"):
+                from .inventory_workspace import fetch_workspace_analysis_images, get_item
+
+                item = get_item(workspace_item_id, str(row["seller_id"]), reconcile=False)
+                if item["analysisJobId"] != job_id:
+                    raise ValueError("Analysis was replaced by a newer job.")
+                photos = [
+                    photo for photo in item["photos"][:5]
+                    if str(photo.get("storageUrl") or photo.get("previewUrl") or "").startswith("https://")
+                ]
+                images = [UploadedImage(photo["data"], photo["mimeType"], photo["filename"])
+                          for photo in fetch_workspace_analysis_images(photos, workspace_item_id)]
             if not images:
                 raise ValueError("Listing analysis job did not contain a usable image.")
 
@@ -1483,6 +1495,8 @@ def run_job(job_id: str) -> dict[str, Any] | None:
                 running_result = {"listing": listing, "auditStatus": "running", "cacheHit": cached_listing is not None}
                 if workspace_item_id:
                     running_result["workspaceItemId"] = workspace_item_id
+                if payload.get("useWorkspacePhotos"):
+                    running_result.update({key: payload[key] for key in ("useWorkspacePhotos", "sellerDefaults", "cacheNamespace")})
                 _update_job(job_id, "running", 65, running_result, "")
             except Exception:
                 audit_future.cancel()
@@ -1590,6 +1604,7 @@ def run_job(job_id: str) -> dict[str, Any] | None:
                     str(row["seller_id"] or ""),
                     result,
                     preserve_seller_edits=True,
+                    expected_job_id=job_id,
                 )
             except Exception:
                 logger.exception("Workspace item enrichment failed after listing analysis")
@@ -1625,16 +1640,16 @@ def run_job(job_id: str) -> dict[str, Any] | None:
             try:
                 with connect() as db:
                     item_row = db.execute(
-                        "SELECT listing_json FROM inventory_items WHERE id=? AND seller_id=?",
-                        (workspace_item_id, str(row["seller_id"] or "")),
+                        "SELECT listing_json FROM inventory_items WHERE id=? AND seller_id=? AND analysis_job_id=?",
+                        (workspace_item_id, str(row["seller_id"] or ""), job_id),
                     ).fetchone()
                     if item_row:
                         listing = json.loads(item_row["listing_json"] or "{}")
                         listing["analysisStatus"] = "failed"
                         listing["analysisError"] = message
                         db.execute(
-                            "UPDATE inventory_items SET listing_json=?, workflow_status='needs_review', updated_at=? WHERE id=? AND seller_id=?",
-                            (json.dumps(listing, ensure_ascii=False), utc_now(), workspace_item_id, str(row["seller_id"] or "")),
+                            "UPDATE inventory_items SET listing_json=?, workflow_status='needs_review', updated_at=? WHERE id=? AND seller_id=? AND analysis_job_id=?",
+                            (json.dumps(listing, ensure_ascii=False), utc_now(), workspace_item_id, str(row["seller_id"] or ""), job_id),
                         )
             except Exception:
                 logger.exception("Workspace item failure state update failed")

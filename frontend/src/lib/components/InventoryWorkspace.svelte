@@ -9,12 +9,12 @@
         inventoryUpdatePhotoGrouping,
         inventoryListBatchItems,
         inventoryAnalyzeBatch,
+        queueInventoryAnalysis,
         inventoryGetItem,
         inventoryPatchItem,
         inventoryEnrichFromResearch,
         inventoryValidateItems,
         inventoryApproveItems,
-        inventorySubmitDrafts,
         inventoryGetItemSubmission,
         inventoryExportBatchDraftCSV,
         ebayCategorySuggestions,
@@ -38,6 +38,7 @@
         resolveUploadFailureState,
     } from "$lib/workspace-uploader";
 
+    export let initialBatchId = "";
     export let onSwitchToListingOptimization = () => {};
     export let onOpenFullReview = () => {};
     export let onOpenAnalysisMonitor = () => {};
@@ -167,6 +168,7 @@
     // Autosave engine
     let autosaveStatus = "idle"; // idle, saving, saved, error
     let autosaveTimeout = null;
+    let activeFlush = null;
     let pendingPatches = new Map(); // itemId -> { field: value }
 
     // Upload & Grouping Drawer / Modal
@@ -183,6 +185,13 @@
     let globalStatus = "";
     let globalError = "";
     let actionLoading = false;
+    let refreshingAnalysis = false;
+    let analysisRefreshError = false;
+
+    $: groupedForAnalysis = items.filter((item) => item.workflowStatus === "grouped" && item.photoCount > 0);
+    $: selectedForAnalysis = groupedForAnalysis.filter((item) => selectedItemIds.has(item.id));
+    $: failedAnalysisItems = items.filter(isAnalysisFailure);
+    $: analysisQueue = items.filter((item) => item.analysisJobId || isAnalysisFailure(item));
 
     // Title & Pricing candidate picker popovers
     let activeTitleCandidatesItemId = null;
@@ -203,8 +212,11 @@
         }
     }
 
-    onMount(async () => {
-        await loadBatches();
+    onMount(() => {
+        selectedBatchId = initialBatchId;
+        void loadBatches();
+        const timer = setInterval(refreshAnalysisQueue, 3000);
+        return () => clearInterval(timer);
     });
 
     onDestroy(() => {
@@ -905,23 +917,66 @@
         reader.readAsText(file);
     }
 
-    async function analyzeSelectedOrBatch() {
-        const ids =
-            selectedItemIds.size > 0
-                ? Array.from(selectedItemIds)
-                : items.map((it) => it.id);
-        if (!ids.length) return;
+    function isAnalysisFailure(item) {
+        return item.workflowStatus === "needs_review" &&
+            ["failed", "timeout"].includes(item.listing?.analysisStatus);
+    }
+
+    function isAnalyzing(item) {
+        return ["analysis_queued", "analysis_running"].includes(item.workflowStatus);
+    }
+
+    async function refreshAnalysisQueue() {
+        if (!selectedBatchId || refreshingAnalysis || batchLoading || actionLoading) return;
+        if (!items.some(isAnalyzing)) return;
+        const batchId = selectedBatchId;
+        refreshingAnalysis = true;
+        try {
+            const refreshed = await inventoryListBatchItems(batchId);
+            if (batchId !== selectedBatchId) return;
+            const byId = new Map(refreshed.map((item) => [item.id, item]));
+            items = items.map((item) => {
+                if (!isAnalyzing(item) || pendingPatches.has(item.id) || autosaveStatus === "saving") return item;
+                return byId.get(item.id) || item;
+            });
+            if (inspectingItemId) inspectingItem = items.find((item) => item.id === inspectingItemId) || null;
+            analysisRefreshError = false;
+        } catch {
+            if (batchId === selectedBatchId) analysisRefreshError = true;
+        } finally {
+            refreshingAnalysis = false;
+        }
+    }
+
+    async function queueAnalysis(itemsToQueue, retryFailed = false) {
+        if (!selectedBatchId || actionLoading || !itemsToQueue.length) return;
+        const batchId = selectedBatchId;
         actionLoading = true;
         globalError = "";
         try {
-            await inventoryAnalyzeBatch(selectedBatchId, ids);
-            items = await inventoryListBatchItems(selectedBatchId);
-            globalStatus = `Analysis queued for ${ids.length} item(s). Vision worker is populating titles and price estimates.`;
+            await flushPendingPatches();
+            if (autosaveStatus === "error") return;
+            const result = await queueInventoryAnalysis(batchId, itemsToQueue.map((item) => item.id), retryFailed);
+            const refreshed = await inventoryListBatchItems(batchId);
+            if (batchId !== selectedBatchId) return;
+            items = refreshed;
+            if (inspectingItemId) inspectingItem = items.find((item) => item.id === inspectingItemId) || null;
+            globalStatus = result.queuedCount ? `Queued ${result.queuedCount} item(s) for analysis.` : "No eligible items to queue.";
         } catch (err) {
-            globalError = err.message || "Failed to start analysis.";
+            globalError = err.message || "Could not queue photo analysis.";
         } finally {
             actionLoading = false;
         }
+    }
+
+    function analyzeSelectedOrBatch() {
+        return queueAnalysis(selectedItemIds.size ? selectedForAnalysis : groupedForAnalysis);
+    }
+
+    async function openReview(item) {
+        await flushPendingPatches();
+        if (autosaveStatus === "error") return;
+        onOpenFullReview(items.find((entry) => entry.id === item.id) || item);
     }
 
     async function reprocessBatch() {
@@ -1007,17 +1062,27 @@
     }
 
     async function flushPendingPatches() {
-        if (pendingPatches.size === 0) {
-            autosaveStatus = "idle";
-            return;
+        while (activeFlush) await activeFlush;
+        if (!pendingPatches.size) return;
+        activeFlush = persistPendingPatches();
+        try {
+            await activeFlush;
+        } finally {
+            activeFlush = null;
         }
+    }
+
+    async function persistPendingPatches() {
         autosaveStatus = "saving";
         const entries = Array.from(pendingPatches.entries());
         pendingPatches.clear();
 
         try {
-            for (const [itemId, patchData] of entries) {
-                const updated = await inventoryPatchItem(itemId, patchData);
+            while (entries.length) {
+                const [itemId, patchData] = entries[0];
+                const saved = await inventoryPatchItem(itemId, patchData);
+                entries.shift();
+                const updated = { ...saved, listing: { ...saved.listing, ...pendingPatches.get(itemId) } };
                 // Update in items list
                 const idx = items.findIndex((it) => it.id === itemId);
                 if (idx !== -1) {
@@ -1033,8 +1098,11 @@
                 if (autosaveStatus === "saved") autosaveStatus = "idle";
             }, 2500);
         } catch (err) {
+            for (const [itemId, patchData] of entries) {
+                pendingPatches.set(itemId, { ...patchData, ...pendingPatches.get(itemId) });
+            }
             autosaveStatus = "error";
-            globalError = `Autosave failed: ${err.message}. Retrying on next change.`;
+            globalError = `Autosave failed: ${err.message}`;
         }
     }
 
@@ -1157,6 +1225,11 @@
 
     async function analyzeWorkspaceItem(itemId) {
         if (!selectedBatchId || !itemId) return;
+        const target = items.find((entry) => entry.id === itemId);
+        if (target && (target.workflowStatus === "grouped" || isAnalysisFailure(target))) {
+            return queueAnalysis([target], isAnalysisFailure(target));
+        }
+        if (!target || isAnalyzing(target)) return;
         actionLoading = true;
         globalError = "";
         try {
@@ -1239,52 +1312,6 @@
             }
         } catch (err) {
             globalError = err.message || "Approval failed.";
-        } finally {
-            actionLoading = false;
-        }
-    }
-
-    async function submitSelectedDrafts() {
-        const approvedBatchItems = items.filter(
-            (it) => it.workflowStatus === "approved",
-        );
-        const ids =
-            selectedItemIds.size > 0
-                ? Array.from(selectedItemIds).filter((id) => {
-                      const it = items.find((i) => i.id === id);
-                      return it && it.workflowStatus === "approved";
-                  })
-                : approvedBatchItems.map((it) => it.id);
-
-        if (!ids.length) {
-            globalError =
-                "No approved items to submit. Validate and approve items before creating eBay drafts.";
-            return;
-        }
-
-        const confirmed = window.confirm(
-            `Submit ${ids.length} approved item(s) to eBay Seller Hub draft feed? No live listings will be created.`,
-        );
-        if (!confirmed) return;
-
-        actionLoading = true;
-        globalError = "";
-        try {
-            const res = await inventorySubmitDrafts(ids);
-            lastDraftResult = {
-                ...res,
-                submittedCount: res.submittedCount || ids.length,
-                feedTaskId: res.feedTaskId,
-            };
-            isDraftResultModalOpen = true;
-            items = await inventoryListBatchItems(selectedBatchId);
-            if (inspectingItemId) {
-                inspectingItem =
-                    items.find((it) => it.id === inspectingItemId) || null;
-            }
-            globalStatus = `Submitted ${res.submittedCount || ids.length} draft(s) to eBay Seller Hub! Task ID: ${res.feedTaskId || "N/A"}.`;
-        } catch (err) {
-            globalError = err.message || "Seller Hub draft submission failed.";
         } finally {
             actionLoading = false;
         }
@@ -1406,14 +1433,11 @@
             const newItemIds = items
                 .filter((item) => !existingItemIds.has(item.id))
                 .map((item) => item.id);
-            if (newItemIds.length) {
-                await inventoryAnalyzeBatch(selectedBatchId, newItemIds);
-                items = await inventoryListBatchItems(selectedBatchId);
-            }
+            const uploadedCount = uploadFiles.length;
             closeUploadModal();
             globalStatus = newItemIds.length
-                ? `Uploaded and grouped ${uploadFiles.length} photo(s). AI title and price analysis is now running.`
-                : `Successfully uploaded ${uploadFiles.length} photo(s) (under 10MB limit) and updated item groups.`;
+                ? `Uploaded and grouped ${uploadedCount} photo(s). Select the item groups to start analysis.`
+                : `Successfully uploaded ${uploadedCount} photo(s) and updated item groups.`;
         } catch (err) {
             try {
                 await reloadBatchData();
@@ -1573,17 +1597,17 @@
                 };
             case "grouped":
                 return {
-                    text: "Grouping photos…",
+                    text: "Grouped",
                     bg: "bg-gray-100 text-gray-700 border-gray-200",
                 };
             case "analysis_queued":
                 return {
-                    text: "Analyzing item…",
+                    text: "Queued",
                     bg: "bg-blue-50 text-blue-700 border-blue-200 animate-pulse",
                 };
             case "analysis_running":
                 return {
-                    text: "Generating title and price…",
+                    text: "Running",
                     bg: "bg-blue-50 text-blue-700 border-blue-200 animate-pulse",
                 };
             case "ready_for_approval":
@@ -1605,7 +1629,7 @@
                     };
                 }
                 return {
-                    text: "Needs review",
+                    text: "Ready for review",
                     bg: "bg-amber-50 text-amber-700 border-amber-200",
                 };
             case "approved":
@@ -1986,6 +2010,51 @@
             </select>
         </div>
     </div>
+
+    {#if groupedForAnalysis.length || analysisQueue.length}
+        <section class="analysis-queue" aria-label="Grouped item analysis">
+            <h3>Item analysis</h3>
+            {#if groupedForAnalysis.length}
+                <div class="analysis-actions">
+                    <button class="action-btn-primary" type="button" disabled={actionLoading || !selectedForAnalysis.length} on:click={() => queueAnalysis(selectedForAnalysis)}>
+                        Start analysis ({selectedForAnalysis.length})
+                    </button>
+                    <button class="action-btn-outline" type="button" disabled={actionLoading} on:click={() => selectedItemIds = new Set(groupedForAnalysis.map((item) => item.id))}>
+                        Select all grouped items
+                    </button>
+                </div>
+                {#each groupedForAnalysis as entry (entry.id)}
+                    <label class="analysis-row">
+                        <input type="checkbox" checked={selectedItemIds.has(entry.id)} on:change={() => toggleSelectItem(entry.id)} disabled={actionLoading} />
+                        <span>{entry.listing?.title || "Item " + entry.id.slice(0, 8)}</span>
+                        <span>{entry.photoCount} photos</span>
+                    </label>
+                {/each}
+            {/if}
+            {#if analysisQueue.length}
+                <h4>Analysis queue</h4>
+                {#if analysisRefreshError}<p role="status">Status is temporarily unavailable. Refreshing automatically.</p>{/if}
+                {#if failedAnalysisItems.length}
+                    <button class="action-btn-outline" type="button" disabled={actionLoading} on:click={() => queueAnalysis(failedAnalysisItems, true)}>
+                        Retry failed items ({failedAnalysisItems.length})
+                    </button>
+                {/if}
+                {#each analysisQueue as entry (entry.id)}
+                    <div class="analysis-row">
+                        <div>
+                            <strong>{entry.listing?.title || "Item " + entry.id.slice(0, 8)}</strong>
+                            <p>{getStatusBadge(entry.workflowStatus, entry).text}</p>
+                        </div>
+                        {#if isAnalysisFailure(entry)}
+                            <button class="action-btn-outline" type="button" disabled={actionLoading} on:click={() => queueAnalysis([entry], true)}>Retry item</button>
+                        {:else if !isAnalyzing(entry)}
+                            <button class="action-btn-outline" type="button" on:click={() => openReview(entry)}>Review Listing</button>
+                        {/if}
+                    </div>
+                {/each}
+            {/if}
+        </section>
+    {/if}
 
     <!-- Alerts / Messages -->
     {#if globalError}
@@ -3338,9 +3407,9 @@
                             type="button"
                             class="full-review-btn"
                             title="Open in full-page Review form"
-                            on:click={() => onOpenFullReview(inspectingItem)}
+                            on:click={() => openReview(inspectingItem)}
                         >
-                            Full Review ↗
+                            Review Listing
                         </button>
                         <button class="close-btn" on:click={closeItemInspector}
                             >✕</button
@@ -4678,10 +4747,9 @@
                     <button
                         type="button"
                         class="action-btn-submit"
-                        on:click={submitSelectedDrafts}
-                        disabled={actionLoading}
+                        disabled
                     >
-                        Create eBay drafts
+                        Draft submission disabled
                     </button>
                     <button
                         type="button"
@@ -5185,6 +5253,13 @@
 {/if}
 
 <style>
+    .analysis-queue { display: grid; gap: .65rem; padding: 1rem; border: 1px solid #cbd5e1; border-radius: .75rem; background: white; color: #0f172a; }
+    .analysis-queue h3, .analysis-queue h4 { font-weight: 700; }
+    .analysis-actions, .analysis-row { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; }
+    .analysis-row { min-height: 44px; justify-content: space-between; border-bottom: 1px solid #e2e8f0; padding: .35rem 0; overflow-wrap: anywhere; }
+    .analysis-row input { width: 1.25rem; height: 1.25rem; }
+    .analysis-row button, .analysis-actions button, .analysis-queue > button { min-height: 44px; }
+
     .workspace-root {
         display: flex;
         flex-direction: column;

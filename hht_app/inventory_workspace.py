@@ -11,6 +11,7 @@ Compatible with existing schema.py, export_ebay_draft_csv, and Seller Hub draft 
 from __future__ import annotations
 
 import hashlib
+import html
 import io
 import json
 import logging
@@ -822,7 +823,7 @@ def reconcile_stale_item_analyses(seller_id: str, max_age_seconds: int = 180) ->
             if status == "completed":
                 raw_res = _decode(job_row["result_json"], {})
                 try:
-                    prepopulate_item_from_analysis(item_id, seller_id, raw_res)
+                    prepopulate_item_from_analysis(item_id, seller_id, raw_res, expected_job_id=job_id)
                     reconciled += 1
                     continue
                 except Exception as exc:
@@ -840,7 +841,7 @@ def reconcile_stale_item_analyses(seller_id: str, max_age_seconds: int = 180) ->
                     )
                 reconciled += 1
                 continue
-            elif age_seconds >= max_age_seconds:
+            elif status == "running" and age_seconds >= max_age_seconds:
                 with connect() as db:
                     db.execute(
                         "UPDATE commerce_jobs SET status = 'failed', error = 'Analysis timed out.', updated_at = ? WHERE id = ?",
@@ -946,7 +947,7 @@ def list_batch_items(batch_id: str, seller_id: str) -> list[dict[str, Any]]:
         return items
 
 
-def get_item(item_id: str, seller_id: str) -> dict[str, Any]:
+def get_item(item_id: str, seller_id: str, *, reconcile: bool = True) -> dict[str, Any]:
     if not seller_id:
         raise ValueError("Seller ownership is required.")
     init_db()
@@ -958,7 +959,7 @@ def get_item(item_id: str, seller_id: str) -> dict[str, Any]:
         if not row:
             raise KeyError(f"Item {item_id} not found.")
 
-        if str(row["workflow_status"] or "") in ("analysis_queued", "analysis_running"):
+        if reconcile and str(row["workflow_status"] or "") in ("analysis_queued", "analysis_running"):
             reconcile_stale_item_analyses(seller_id)
             row = db.execute(
                 "SELECT * FROM inventory_items WHERE id = ? AND seller_id = ?",
@@ -1023,6 +1024,7 @@ def _execute_patch_item_update(
     modified_fields: set[str],
     clear_approval: bool,
     now: str,
+    expected_updated_at: str,
 ) -> None:
     live_row = db.execute(
         "SELECT workflow_status, approval_content_hash FROM inventory_items WHERE id = ? AND seller_id = ?",
@@ -1045,10 +1047,10 @@ def _execute_patch_item_update(
                    workflow_status = ?, seller_confirmed = ?,
                    approval_content_hash = '', approved_content_hash = NULL,
                    approved_at = NULL, approved_by = '', updated_at = ?
-               WHERE id = ? AND seller_id = ? AND workflow_status = ? AND approval_content_hash = ?""",
+               WHERE id = ? AND seller_id = ? AND workflow_status = ? AND approval_content_hash = ? AND updated_at = ?""",
             (
                 _json(listing), _json(provenance), _json(validation),
-                new_status, False, now, item_id, seller_id, live_status, live_hash,
+                new_status, False, now, item_id, seller_id, live_status, live_hash, expected_updated_at,
             ),
         )
     else:
@@ -1056,10 +1058,10 @@ def _execute_patch_item_update(
             """UPDATE inventory_items
                SET listing_json = ?, provenance_json = ?, validation_json = ?,
                    workflow_status = ?, updated_at = ?
-               WHERE id = ? AND seller_id = ? AND workflow_status = ? AND approval_content_hash = ?""",
+               WHERE id = ? AND seller_id = ? AND workflow_status = ? AND approval_content_hash = ? AND updated_at = ?""",
             (
                 _json(listing), _json(provenance), _json(validation),
-                new_status, now, item_id, seller_id, live_status, live_hash,
+                new_status, now, item_id, seller_id, live_status, live_hash, expected_updated_at,
             ),
         )
     if getattr(cur, "rowcount", None) == 0:
@@ -1085,7 +1087,8 @@ def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str,
         "title", "price", "cat", "cid", "brand", "model", "size",
         "color", "dept", "type", "style", "mat", "pat", "cnote",
         "cid_condition", "quantity", "desc", "madeIn", "serialNumber",
-        "measurements", "itemSpecifics"
+        "measurements", "itemSpecifics", "categoryName", "notes", "upc", "sku",
+        "theme", "slv", "nk", "sea", "occ", "st", "vin"
     }
 
     modified_fields = set()
@@ -1151,8 +1154,15 @@ def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str,
     saved_cat = listing.get("cat")
     saved_cid = listing.get("cid")
 
-    # Auto-normalize listing attributes
-    listing = normalize_listing(listing)
+    # Keep seller prose and workspace metadata through the shared listing normalization.
+    if "desc" in modified_fields and listing.get("desc") and not re.search(r"</?(?:p|ul|li|strong)\b", str(listing["desc"]), re.I):
+        listing["desc"] = f"<p>{html.escape(str(listing['desc']))}</p>"
+    workspace_fields = (
+        "quantity", "upc", "cid_condition", "coverUrl", "photoCount", "researchClues", "categoryQuery",
+        "analysisStatus", "analysisError", "pricingRecommendation", "activeListingEstimate",
+        "soldPricing", "pricingSource", "pricingSearchKeywords",
+    )
+    listing = normalize_listing(listing) | {key: listing[key] for key in workspace_fields if key in listing}
 
     # Restore exact seller-edited values
     if seller_edited_title and saved_title:
@@ -1185,7 +1195,7 @@ def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str,
     approval_hash_update = []
     if current_status not in {"draft_submitted", "draft_result_available"}:
         if is_valid and has_required and all_confirmed:
-            if current_status in {"needs_review", "grouped", "analysis_running"}:
+            if current_status in {"needs_review", "grouped"}:
                 new_status = "ready_for_approval"
         else:
             if current_status in {"ready_for_approval", "approved"}:
@@ -1200,7 +1210,7 @@ def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str,
     with connect() as db:
         _execute_patch_item_update(
             db, item_id, seller_id, listing, provenance, validation,
-            new_status, modified_fields, bool(approval_hash_update), now,
+            new_status, modified_fields, bool(approval_hash_update), now, current_item["updatedAt"],
         )
 
     return get_item(item_id, seller_id)
@@ -1359,7 +1369,8 @@ def approve_items(item_ids: list[str], seller_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def prepopulate_item_from_analysis(
-    item_id: str, seller_id: str, analysis_result: dict[str, Any], preserve_seller_edits: bool = True
+    item_id: str, seller_id: str, analysis_result: dict[str, Any], preserve_seller_edits: bool = True,
+    *, expected_job_id: str | None = None, attempts: int = 3,
 ) -> dict[str, Any]:
     """Merge an AI analysis result into an inventory item.
     
@@ -1370,7 +1381,9 @@ def prepopulate_item_from_analysis(
     - Flags uncertain or missing fields
     - Does NOT invent brand, size, model, measurements, condition, or market comps.
     """
-    item = get_item(item_id, seller_id)
+    item = get_item(item_id, seller_id, reconcile=False)
+    if expected_job_id and item["analysisJobId"] != expected_job_id:
+        return item
     listing = dict(item["listing"])
     provenance = dict(item["provenance"])
     ai_listing = analysis_result.get("listing", {})
@@ -1378,7 +1391,7 @@ def prepopulate_item_from_analysis(
     # Existing seller edits to preserve
     seller_edited_keys = {
         k for k, p in provenance.items()
-        if isinstance(p, dict) and p.get("source") == "seller_input" and p.get("sellerConfirmed") is True
+        if isinstance(p, dict) and p.get("sellerConfirmed") is True
     }
 
     # Extract field candidates
@@ -1415,7 +1428,8 @@ def prepopulate_item_from_analysis(
         cid = str(ai_listing.get("cid") or "").strip()
         if cat:
             listing["cat"] = cat
-            listing["cid"] = cid
+            if not (preserve_seller_edits and "cid" in seller_edited_keys) and cid:
+                listing["cid"] = cid
             provenance["cat"] = {
                 "source": "ai_estimate",
                 "confidence": "medium",
@@ -1445,8 +1459,11 @@ def prepopulate_item_from_analysis(
             "sellerConfirmed": False,
         }
 
-    # Pricing recommendations via pricing_recommendation
-    pricing_rec = pricing_recommendation(listing)
+    # Keep the worker's comparable evidence attached to the editable listing.
+    for key in ("pricingRecommendation", "activeListingEstimate", "soldPricing", "pricingSource", "pricingSearchKeywords"):
+        if key in ai_listing:
+            listing[key] = ai_listing[key]
+    pricing_rec = ai_listing.get("pricingRecommendation") or pricing_recommendation(listing)
     pricing_options = {}
     base_price = None
     if pricing_rec.get("status") != "error" and pricing_rec.get("recommendedPrice"):
@@ -1462,8 +1479,8 @@ def prepopulate_item_from_analysis(
                 pass
 
     if base_price:
-        low_p = float(pricing_rec.get("lowSoldPrice") or round(base_price * 0.85, 2))
-        high_p = float(pricing_rec.get("highSoldPrice") or round(base_price * 1.15, 2))
+        low_p = float(pricing_rec.get("lowPrice") or pricing_rec.get("lowSoldPrice") or round(base_price * 0.85, 2))
+        high_p = float(pricing_rec.get("highPrice") or pricing_rec.get("highSoldPrice") or round(base_price * 1.15, 2))
 
         pricing_options = {
             "quick_sale": {
@@ -1529,17 +1546,22 @@ def prepopulate_item_from_analysis(
             "sellerConfirmed": False,
         }
 
+    listing["analysisStatus"] = "complete"
+    listing.pop("analysisError", None)
+    if "desc" not in seller_edited_keys and ai_listing.get("desc"):
+        listing["desc"] = ai_listing["desc"]
+
     # Validate
     validation = check_listing_rules(listing, item["photoCount"], {})
 
     now = _now_iso()
     with connect() as db:
-        db.execute(
+        updated = db.execute(
             """UPDATE inventory_items
                SET listing_json = ?, provenance_json = ?, validation_json = ?,
                    pricing_options_json = ?, title_candidates_json = ?,
                    workflow_status = 'needs_review', updated_at = ?
-               WHERE id = ? AND seller_id = ?""",
+               WHERE id = ? AND seller_id = ? AND updated_at = ?""",
             (
                 _json(listing),
                 _json(provenance),
@@ -1549,10 +1571,18 @@ def prepopulate_item_from_analysis(
                 now,
                 item_id,
                 seller_id,
+                item["updatedAt"],
             ),
         )
 
-    return get_item(item_id, seller_id)
+    if updated.rowcount == 0:
+        if attempts <= 1:
+            raise ValueError("The item changed during analysis. Its latest edits are preserved.")
+        return prepopulate_item_from_analysis(
+            item_id, seller_id, analysis_result, preserve_seller_edits,
+            expected_job_id=expected_job_id, attempts=attempts - 1,
+        )
+    return get_item(item_id, seller_id, reconcile=False)
 
 
 def enrich_item_from_research_clues(
@@ -1653,6 +1683,85 @@ def enrich_item_from_research_clues(
     return get_item(item_id, seller_id)
 
 
+def fetch_workspace_analysis_images(photos: list[dict[str, Any]], item_id: str) -> list[dict[str, Any]]:
+    def _fetch_photo(p: dict[str, Any]) -> dict[str, Any] | None:
+        url = str(p.get("storageUrl") or p.get("previewUrl") or "").strip()
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "HHT-Commerce-Agent/1.0"})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                data = response.read(12 * 1024 * 1024 + 1)
+            if len(data) > 12 * 1024 * 1024:
+                raise ValueError("Photo exceeds the analysis size limit.")
+            if data:
+                return {
+                    "data": data,
+                    "mimeType": "image/jpeg",
+                    "filename": str(p.get("originalFilename") or "photo.jpg"),
+                }
+        except Exception as exc:
+            logger.warning("Workspace photo download failed for item %s: %s", item_id, type(exc).__name__)
+            return None
+        return None
+
+    images: list[dict[str, Any]] = []
+    if len(photos) > 1:
+        with ThreadPoolExecutor(max_workers=min(5, len(photos))) as pool:
+            for img in pool.map(_fetch_photo, photos):
+                if img:
+                    images.append(img)
+    else:
+        for p in photos:
+            img = _fetch_photo(p)
+            if img:
+                images.append(img)
+
+    if sum(len(img["data"]) for img in images) > 12 * 1024 * 1024:
+        raise ValueError("Analysis photos exceed the 12 MB per-item limit.")
+    return images
+
+
+def queue_workspace_analysis(batch_id: str, seller_id: str, item_ids: list[str], *, retry_failed: bool = False) -> dict[str, Any]:
+    """Claim the selected inventory items and persist their worker jobs in one transaction."""
+    get_batch(batch_id, seller_id)
+    job_ids = []
+    now = _now_iso()
+    with connect() as db:
+        for item_id in sorted(set(item_ids)):
+            item = db.execute(
+                "SELECT workflow_status, listing_json, analysis_job_id FROM inventory_items "
+                "WHERE id=? AND batch_id=? AND seller_id=?",
+                (item_id, batch_id, seller_id),
+            ).fetchone()
+            if not item:
+                continue
+            status = item["workflow_status"]
+            listing = _decode(item["listing_json"], {})
+            failed = status == "needs_review" and listing.get("analysisStatus") in {"failed", "timeout"}
+            if not (failed if retry_failed else status == "grouped"):
+                continue
+            job_id = str(uuid.uuid4())
+            claimed = db.execute(
+                "UPDATE inventory_items SET workflow_status='analysis_queued', analysis_job_id=?, updated_at=? "
+                "WHERE id=? AND seller_id=? AND workflow_status=? AND analysis_job_id=?",
+                (job_id, now, item_id, seller_id, status, item["analysis_job_id"]),
+            )
+            if claimed.rowcount != 1:
+                continue
+            payload = {
+                "workspaceItemId": item_id,
+                "useWorkspacePhotos": True,
+                "cacheNamespace": seller_id,
+                "sellerDefaults": {"analysisHints": listing.get("researchClues", {})},
+            }
+            db.execute(
+                "INSERT INTO commerce_jobs(id,kind,status,progress,result_json,error,created_at,updated_at,seller_id) "
+                "VALUES(?,'listing_analysis','queued',0,?,'',?,?,?)",
+                (job_id, _json(payload), now, now, seller_id),
+            )
+            job_ids.append(job_id)
+    return {"queuedCount": len(job_ids), "jobIds": job_ids, "batchId": batch_id}
+
+
 def start_workspace_analysis(
     batch_id: str, seller_id: str, item_ids: list[str] | None = None
 ) -> dict[str, Any]:
@@ -1682,36 +1791,7 @@ def start_workspace_analysis(
             if str(p.get("storageUrl") or p.get("previewUrl") or "").strip().lower().startswith("https://")
         ]
 
-        def _fetch_photo(p: dict[str, Any]) -> dict[str, Any] | None:
-            url = str(p.get("storageUrl") or p.get("previewUrl") or "").strip()
-            try:
-                request = urllib.request.Request(url, headers={"User-Agent": "HHT-Commerce-Agent/1.0"})
-                with urllib.request.urlopen(request, timeout=10) as response:
-                    data = response.read(12 * 1024 * 1024 + 1)
-                if len(data) > 12 * 1024 * 1024:
-                    raise ValueError("Photo exceeds the analysis size limit.")
-                if data:
-                    return {
-                        "data": data,
-                        "mimeType": "image/jpeg",
-                        "filename": str(p.get("originalFilename") or "photo.jpg"),
-                    }
-            except Exception as exc:
-                logger.warning("Workspace photo download failed for item %s: %s", item["id"], type(exc).__name__)
-                return None
-            return None
-
-        images: list[dict[str, Any]] = []
-        if len(photos) > 1:
-            with ThreadPoolExecutor(max_workers=min(5, len(photos))) as pool:
-                for img in pool.map(_fetch_photo, photos):
-                    if img:
-                        images.append(img)
-        else:
-            for p in photos:
-                img = _fetch_photo(p)
-                if img:
-                    images.append(img)
+        images = fetch_workspace_analysis_images(photos, item["id"])
 
         if not images:
             raise ValueError(f"No usable hosted photos are available for item {item['id'][:8]}.")
@@ -1843,6 +1923,25 @@ def _build_submission_snapshot(item: dict[str, Any]) -> dict[str, Any]:
     acknowledged = bool(item.get("sellerConfirmed")) or bool(listing.get("reviewAcknowledged"))
     listing["reviewAcknowledged"] = acknowledged
     return copy.deepcopy(listing)
+
+
+def preview_workspace_draft(item_id: str, seller_id: str) -> dict[str, Any]:
+    from .ebay_drafts import missing_draft_config
+    from .seller_hub_draft_template import preview_seller_hub_draft
+
+    item = get_item(item_id, seller_id)
+    snapshot = _build_submission_snapshot(item)
+    metadata = _fetch_export_category_metadata([item]).get(str(snapshot.get("cat") or ""))
+    result = preview_seller_hub_draft(snapshot, metadata)
+    if not str(snapshot.get("desc") or "").strip():
+        result["issues"].append({"field": "Description", "message": "Add a listing description."})
+    if not snapshot.get("cid"):
+        result["issues"].append({"field": "Condition ID", "message": "Choose the item condition."})
+    if str(snapshot.get("cid") or "") in {"3000", "4000", "5000", "6000"} and not str(snapshot.get("cnote") or "").strip():
+        result["issues"].append({"field": "Condition description", "message": "Describe the condition of the used item."})
+    result["missingPolicies"] = missing_draft_config()
+    result["taxonomyAvailable"] = bool(metadata)
+    return result
 
 
 def _prepare_submission_item(
