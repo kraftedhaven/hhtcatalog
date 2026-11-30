@@ -1,6 +1,7 @@
 <script>
     import { inventoryDraftPreview } from "$lib/api";
     import { reviewAspectId } from "$lib/ebay.js";
+    import { getMarketPricingEvidence } from "$lib/workspace-helpers.js";
 
     export let item;
     export let revision;
@@ -25,7 +26,7 @@
     $: refresh(item.inventoryItemId, revision);
     $: photoUrls = String(preview?.fields.find(([field]) => field === "Item photo URL")?.[1] || "")
         .split("|").filter((url) => url.startsWith("https://"));
-    $: evidence = item.pricingRecommendation;
+    $: evidence = getMarketPricingEvidence({ listing: item });
 
     async function refresh(itemId, _revision) {
         const pending = ++request;
@@ -68,18 +69,19 @@
 
     <section aria-label="Pricing evidence">
         <h3>Pricing evidence</h3>
-        {#if evidence}
-            <p>{evidence.sampleSize || 0} comparables · {(evidence.pricingSource || "estimate").replace(/_/g, " ")}</p>
-            {#if evidence.sampleSize && evidence.lowPrice && evidence.highPrice}
-                <p>Comparable range ${Number(evidence.lowPrice).toFixed(2)}–${Number(evidence.highPrice).toFixed(2)}</p>
-            {/if}
-            {#if evidence.comparableQuery}<p>Search terms: {evidence.comparableQuery}</p>{/if}
-            {#if evidence.adjustmentReason}<p>{evidence.adjustmentReason}</p>{/if}
-        {:else if item.pricingOptions?.balanced}
-            <p>Estimated price ${Number(item.pricingOptions.balanced.price).toFixed(2)}. {item.pricingOptions.balanced.reason}</p>
-        {:else}
-            <p>No pricing evidence is available yet.</p>
+        {#if evidence.soldCount}
+            <p>{evidence.soldCount} sold comparables · ${evidence.soldLow.toFixed(2)}–${evidence.soldHigh.toFixed(2)}</p>
         {/if}
+        {#if evidence.activeCount}
+            <p>{evidence.activeCount} active listings · ${evidence.activeLow.toFixed(2)}–${evidence.activeHigh.toFixed(2)}</p>
+        {/if}
+        {#if evidence.marketMessage}
+            <p>{evidence.marketMessage}</p>
+        {/if}
+        {#if evidence.aiEstimatedPrice && !evidence.hasMarketEvidence}
+            <p>Photo-based estimate ${evidence.aiEstimatedPrice.toFixed(2)}</p>
+        {/if}
+        {#if item.pricingRecommendation?.comparableQuery}<p>Search terms: {item.pricingRecommendation.comparableQuery}</p>{/if}
         <a href="#review-price">Edit price</a>
     </section>
 

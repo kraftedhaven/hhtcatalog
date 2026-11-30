@@ -18,6 +18,7 @@ Strictly adheres to:
 from __future__ import annotations
 
 import csv
+import html
 import io
 import re
 from typing import Any
@@ -321,6 +322,9 @@ def _build_official_draft_row(
     for k, v in item.items():
         if k not in listing_data and k not in {"listing", "provenance", "validation", "pricingOptions", "titleCandidates"}:
             listing_data[k] = v
+    description = _text(listing_data.get("desc"))
+    if description and not re.search(r"</?(?:p|ul|li|strong)\b", description, re.I):
+        listing_data["desc"] = f"<p>{html.escape(description)}</p>"
     listing = normalize_listing(listing_data)
     price = _price(listing.get("price"))
     sku = _draft_sku(item, listing)
