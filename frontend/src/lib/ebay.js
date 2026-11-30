@@ -96,3 +96,7 @@ function isBag(item) {
 function isShoe(item) {
     return String(item.cat || '') === '93427' || /shoe|sneaker|boot|loafer|sandal/i.test(item.type || '');
 }
+
+export function reviewAspectId(name) {
+    return "review-aspect-" + String(name).trim().toLowerCase().replace(/[^a-z0-9]+/g, "-");
+}

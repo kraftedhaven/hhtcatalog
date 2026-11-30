@@ -1299,7 +1299,14 @@ def inventory_batch_analyze(batch_id):
     body = request.get_json(silent=True) or {}
     item_ids = body.get("itemIds")
     try:
-        result = inventory_workspace.start_workspace_analysis(batch_id, str(seller_id), item_ids)
+        if body.get("workerQueue") is True:
+            if not isinstance(item_ids, list) or not all(isinstance(item_id, str) for item_id in item_ids):
+                raise ValueError("itemIds must be an array of item IDs.")
+            result = inventory_workspace.queue_workspace_analysis(
+                batch_id, str(seller_id), item_ids, retry_failed=_strict_json_bool(body.get("retryFailed"), "retryFailed")
+            )
+        else:
+            result = inventory_workspace.start_workspace_analysis(batch_id, str(seller_id), item_ids)
         return jsonify({"result": result}), 202
     except (KeyError, ValueError) as exc:
         return jsonify({"error": str(exc)}), 400
@@ -1446,6 +1453,15 @@ def inventory_items_approve():
         return jsonify({"result": result})
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+
+
+@app.get("/api/inventory/items/<item_id>/draft-preview")
+def inventory_item_draft_preview(item_id):
+    try:
+        result = inventory_workspace.preview_workspace_draft(item_id, str(g.seller_id))
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify({"result": result}), 200, {"Cache-Control": "no-store"}
 
 
 @app.route("/api/inventory/items/submit-drafts", methods=["POST"])

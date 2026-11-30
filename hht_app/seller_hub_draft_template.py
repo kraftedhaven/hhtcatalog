@@ -18,6 +18,7 @@ Strictly adheres to:
 from __future__ import annotations
 
 import csv
+import html
 import io
 import re
 from typing import Any
@@ -264,12 +265,6 @@ def export_seller_hub_draft_csv(
         raise ValueError("Cannot export empty item list to Seller Hub Draft CSV.")
 
     parsed_template = parse_official_template(template_text or build_default_template_text())
-    info_rows = parsed_template["info_rows"]
-    headers = parsed_template["headers"]
-    action_header = parsed_template["action_header"]
-    cat_header = parsed_template["category_header"]
-    title_header = parsed_template["title_header"]
-
     category_metadata_map = category_metadata_map or {}
 
     # Strict Validation of every row before export
@@ -283,28 +278,37 @@ def export_seller_hub_draft_csv(
     if all_errors:
         raise DraftExportValidationError(all_errors)
 
+    return _render_draft_csv(parsed_template, unique_items)[0]
+
+
+def preview_seller_hub_draft(item: dict[str, Any], category_metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    template = parse_official_template(build_default_template_text())
+    csv_text, rows = _render_draft_csv(template, [item])
+    return {
+        "csv": csv_text,
+        "fields": list(rows[0].items()),
+        "issues": validate_item_for_draft(item, category_metadata=category_metadata),
+    }
+
+
+def _render_draft_csv(template: dict[str, Any], items: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    headers = template["headers"]
+    action_header = template["action_header"]
     out = io.StringIO(newline="")
     writer = csv.writer(out, lineterminator="\n")
-
-    # 1. Preserve #INFO rows
-    for row in info_rows:
+    for row in template["info_rows"]:
         padded = row + [""] * max(0, len(headers) - len(row))
         writer.writerow(padded[:len(headers)])
-
-    # 2. Write exact official headers
     writer.writerow(headers)
 
-    # 3. Populate rows
-    for item in unique_items:
-        row_dict = _build_official_draft_row(item, headers, action_header, cat_header, title_header)
-        # Safety check: ensure Action is strictly Draft
-        action_val = str(row_dict.get(action_header) or "").strip()
-        if action_val.lower() in LIVE_ACTIONS or action_val.lower() != "draft":
-            row_dict[action_header] = "Draft"
-
-        writer.writerow([row_dict.get(col, "") for col in headers])
-
-    return out.getvalue()
+    rows = []
+    for item in items:
+        values = _build_official_draft_row(item, headers, action_header, template["category_header"], template["title_header"])
+        values[action_header] = "Draft"
+        row = {header: values.get(header, "") for header in headers}
+        writer.writerow(row.values())
+        rows.append(row)
+    return out.getvalue(), rows
 
 
 def _build_official_draft_row(
@@ -318,6 +322,9 @@ def _build_official_draft_row(
     for k, v in item.items():
         if k not in listing_data and k not in {"listing", "provenance", "validation", "pricingOptions", "titleCandidates"}:
             listing_data[k] = v
+    description = _text(listing_data.get("desc"))
+    if description and not re.search(r"</?(?:p|ul|li|strong)\b", description, re.I):
+        listing_data["desc"] = f"<p>{html.escape(description)}</p>"
     listing = normalize_listing(listing_data)
     price = _price(listing.get("price"))
     sku = _draft_sku(item, listing)

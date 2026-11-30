@@ -267,11 +267,25 @@ def _validate_listing(listing: dict[str, Any]) -> None:
         raise EbayDraftError(400, "invalid_request", str(message)[:240])
 
 
+DRAFT_CONFIG_FIELDS = {
+    "EBAY_MERCHANT_LOCATION_KEY": "Inventory location",
+    "EBAY_FULFILLMENT_POLICY_ID": "Shipping policy",
+    "EBAY_PAYMENT_POLICY_ID": "Payment policy",
+    "EBAY_RETURN_POLICY_ID": "Return policy",
+}
+
+
+def missing_draft_config() -> list[dict[str, str]]:
+    return [
+        {"setting": setting, "label": label}
+        for setting, label in DRAFT_CONFIG_FIELDS.items()
+        if not os.environ.get(setting, "").strip()
+    ]
+
+
 def _validate_draft_config() -> None:
-    _required_env("EBAY_MERCHANT_LOCATION_KEY")
-    _required_env("EBAY_FULFILLMENT_POLICY_ID")
-    _required_env("EBAY_PAYMENT_POLICY_ID")
-    _required_env("EBAY_RETURN_POLICY_ID")
+    for setting in DRAFT_CONFIG_FIELDS:
+        _required_env(setting)
 
 
 def _draft_warnings(listing: dict[str, Any]) -> list[str]:

@@ -464,6 +464,18 @@ export async function inventoryAnalyzeBatch(batchId, itemIds = null) {
     return body.result || body;
 }
 
+export function queueInventoryAnalysis(batchId, itemIds, retryFailed = false) {
+    return commerceRequest(`/api/inventory/batches/${encodeURIComponent(batchId)}/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemIds, workerQueue: true, retryFailed }),
+    });
+}
+
+export function inventoryDraftPreview(itemId) {
+    return commerceRequest(`/api/inventory/items/${encodeURIComponent(itemId)}/draft-preview`);
+}
+
 export async function inventoryGetItem(itemId) {
     const res = await authenticatedFetch(`${baseUrl()}/api/inventory/items/${encodeURIComponent(itemId)}`);
     const body = await parseResponse(res);

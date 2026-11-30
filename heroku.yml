@@ -2,7 +2,7 @@ build:
   docker:
     web: Dockerfile
 run:
-  web: sh -c "gunicorn --bind 0.0.0.0:${PORT:-8080} --workers ${GUNICORN_WORKERS:-2} --timeout ${GUNICORN_TIMEOUT:-120} app:app"
+  web: sh -c "env EBAY_DRAFTS_ENABLED=false EBAY_MUTATIONS_ENABLED=false gunicorn --bind 0.0.0.0:${PORT:-8080} --workers ${GUNICORN_WORKERS:-2} --timeout ${GUNICORN_TIMEOUT:-120} app:app"
   worker:
     command:
       - python worker.py
