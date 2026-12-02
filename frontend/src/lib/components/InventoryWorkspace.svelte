@@ -998,6 +998,42 @@
         };
     }
 
+    function isPriceConfirmed(item) {
+        return Boolean(item.sellerConfirmed || item.provenance?.price?.sellerConfirmed);
+    }
+
+    function summarizeBatchReadiness(batchItems) {
+        let readyCount = 0;
+        let missingSpecificsCount = 0;
+        let priceConfirmationCount = 0;
+        const needsAttention = [];
+
+        for (const item of batchItems) {
+            const readiness = getItemReadiness(item);
+            const finalized = ["approved", "draft_submitted", "draft_result_available"]
+                .includes(item.workflowStatus);
+            const needsPriceConfirmation = !finalized &&
+                !readiness.missing.includes("Price") && !isPriceConfirmed(item);
+
+            if (readiness.ready && !needsPriceConfirmation) {
+                readyCount += 1;
+                continue;
+            }
+
+            const missing = readiness.missing;
+            if (missing.some((field) => field.startsWith("Aspect: "))) missingSpecificsCount += 1;
+            if (needsPriceConfirmation) priceConfirmationCount += 1;
+            const issues = [...missing];
+            if (needsPriceConfirmation) issues.push("Confirm price");
+            if (issues.length === 0) issues.push("Review item");
+            needsAttention.push({ item, issues });
+        }
+
+        return { readyCount, missingSpecificsCount, priceConfirmationCount, needsAttention };
+    }
+
+    $: batchReadiness = summarizeBatchReadiness(items);
+
     function getItemReadiness(item) {
         if (!item) return { ready: false, percent: 0, missing: [] };
         const l = item.listing || {};
@@ -2315,6 +2351,37 @@
         </div>
     </div>
 
+    {#if items.length > 0}
+        <details class="my-3 rounded-lg border border-slate-200 bg-white px-4 py-3">
+            <summary class="cursor-pointer text-sm font-semibold text-slate-800">
+                Batch readiness
+                <span class="ml-2 font-normal text-slate-600">
+                    {batchReadiness.readyCount} ready ?
+                    {batchReadiness.missingSpecificsCount} missing required specifics ?
+                    {batchReadiness.priceConfirmationCount} need price confirmation
+                </span>
+            </summary>
+            {#if batchReadiness.needsAttention.length > 0}
+                <ul aria-label="Items that need attention" class="mt-2 divide-y divide-slate-100">
+                    {#each batchReadiness.needsAttention as { item, issues } (item.id)}
+                        <li class="flex flex-wrap items-baseline gap-x-3 gap-y-1 py-2 text-sm">
+                            <button
+                                type="button"
+                                class="text-left font-medium text-blue-700 underline"
+                                on:click={() => openItemInspector(item)}
+                            >
+                                {item.listing?.title?.trim() || item.listing?.sku || item.id}
+                            </button>
+                            <span class="text-slate-600">{issues.join(", ")}</span>
+                        </li>
+                    {/each}
+                </ul>
+            {:else}
+                <p class="mt-2 text-sm text-slate-600">All items are ready.</p>
+            {/if}
+        </details>
+    {/if}
+
     <!-- Instruction Help Bar with View Mode Toggle & Filters -->
     <div class="instruction-bar">
         <div class="instruction-help-copy flex items-center gap-3">
@@ -3613,7 +3680,7 @@
                                             <div
                                                 class="text-[10px] text-slate-500 flex items-center gap-1 whitespace-nowrap"
                                             >
-                                                {#if item.provenance?.price?.sellerConfirmed || item.sellerConfirmed}
+                                                {#if isPriceConfirmed(item)}
                                                     <span
                                                         class="text-emerald-700 font-bold"
                                                         >✓ Confirmed</span
@@ -4547,7 +4614,7 @@
                             <h4 class="inspector-section-title mb-0 flex items-center gap-1.5 text-emerald-950">
                                 <span>💰 Marketplace Pricing Evidence</span>
                             </h4>
-                            {#if inspectingItem.sellerConfirmed || inspectingItem.provenance?.price?.sellerConfirmed}
+                            {#if isPriceConfirmed(inspectingItem)}
                                 <span class="text-[11px] px-2 py-0.5 rounded font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
                                     ✓ Price Confirmed
                                 </span>
