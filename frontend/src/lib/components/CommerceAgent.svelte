@@ -1,5 +1,6 @@
 <script>
     import { tick } from "svelte";
+    import ListingRecovery from "./ListingRecovery.svelte";
 
     import {
         commerceApprove,
@@ -692,6 +693,8 @@
             </button>
         </div>
     </div>
+
+    <ListingRecovery />
 
     <div class="commerce-head">
         <div>

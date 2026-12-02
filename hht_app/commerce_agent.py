@@ -861,7 +861,7 @@ def import_active_listings(seller_id: str | None = None) -> dict[str, Any]:
         if page >= int(result.get("totalPages") or 1) or not items:
             break
         page += 1
-    stale = _mark_inactive_active_import_records(active_skus)
+    stale = _mark_inactive_active_import_records(active_skus, seller_id)
     return {"imported": imported, "totalEntries": total_entries, "total": count_listings(), "staleMarkedInactive": stale, "source": "trading_active"}
 
 
@@ -872,7 +872,7 @@ def _merge_active_listing(existing: dict[str, Any], listing: dict[str, Any], sku
         "cat", "categoryName", "itemSpecifics", "brand", "model", "size", "color",
         "dept", "type", "style", "theme", "mat", "pat", "slv", "nk", "sea", "occ",
         "st", "vin", "madeIn", "serialNumber", "measurements", "attributeEvidence",
-        "sourceTitle", "sourceDescription", "watchCount", "location",
+        "sourceTitle", "sourceDescription", "watchCount", "location", "listingStartTime",
     ):
         if not listing.get(field) and existing.get(field):
             normalized[field] = existing[field]
@@ -887,7 +887,7 @@ def _merge_active_listing(existing: dict[str, Any], listing: dict[str, Any], sku
     return normalized
 
 
-def _mark_inactive_active_import_records(active_skus: set[str]) -> int:
+def _mark_inactive_active_import_records(active_skus: set[str], seller_id: str | None = None) -> int:
     """Mark local active-import records absent from a completed refresh as inactive.
 
     This changes local catalog state only. It never calls eBay or changes a
@@ -895,7 +895,12 @@ def _mark_inactive_active_import_records(active_skus: set[str]) -> int:
     """
     marked = 0
     with connect() as db:
-        rows = db.execute("SELECT id,sku,data_json FROM listings WHERE marketplace=?", (_marketplace(),)).fetchall()
+        query = "SELECT id,sku,data_json FROM listings WHERE marketplace=?"
+        params = (_marketplace(),)
+        if seller_id:
+            query += " AND seller_id=?"
+            params += (seller_id,)
+        rows = db.execute(query, params).fetchall()
         for row in rows:
             item = _decode(row["data_json"], {})
             if str(row["sku"]) in active_skus:
@@ -965,7 +970,10 @@ def _report_records(body: dict[str, Any], fallback_date: str) -> list[dict[str, 
         dimensions = record.get("dimensionValues") if isinstance(record.get("dimensionValues"), list) else []
         values = record.get("metricValues") if isinstance(record.get("metricValues"), list) else []
         dimensions = [entry.get("value") if isinstance(entry, dict) else entry for entry in dimensions]
-        values = [entry.get("value") if isinstance(entry, dict) else entry for entry in values]
+        values = [
+            (entry.get("value") if entry.get("applicable") is not False else None)
+            if isinstance(entry, dict) else entry for entry in values
+        ]
         mapped = {metric: value for metric, value in zip(metrics, values)}
         listing_id = str(record.get("listingId") or "")
         metric_date = fallback_date
@@ -1011,20 +1019,35 @@ def _store_performance_rows(rows: list[dict[str, Any]], fallback_date: str) -> i
         return stored
 
 
-def sync_performance(days: int = 30, listing_ids: list[str] | None = None) -> dict[str, Any]:
+def sync_performance(days: int = 30, listing_ids: list[str] | None = None, *, recovery_seller_id=None) -> dict[str, Any]:
     """Read official eBay traffic metrics in the documented 200-listing batches."""
     init_db()
     if listing_ids is None:
         listing_ids = [str(row["listing_id"]) for row in connect_listing_ids()]
     listing_ids = list(dict.fromkeys(value.strip() for value in listing_ids if value.strip()))
     start, end = _date_window(days)
+    metrics = PERFORMANCE_METRICS
+    if recovery_seller_id:
+        end_day = datetime.now(timezone.utc).date() - timedelta(days=1)
+        start = (end_day - timedelta(days=days - 1)).strftime("%Y%m%d")
+        end = end_day.strftime("%Y%m%d")
+        metrics = ",".join((
+            "TOTAL_IMPRESSION_TOTAL", "LISTING_IMPRESSION_SEARCH_RESULTS_PAGE",
+            "LISTING_VIEWS_SOURCE_SEARCH_RESULTS_PAGE", "LISTING_VIEWS_TOTAL", "TRANSACTION",
+        ))
     all_rows: list[dict[str, Any]] = []
     for offset in range(0, len(listing_ids), 200):
         chunk = listing_ids[offset:offset + 200]
         filters = f"marketplace_ids:{{{_marketplace()}}},date_range:[{start}..{end}],listing_ids:{{{'|'.join(chunk)}}}"
-        body = _analytics_get({"dimension": "LISTING", "filter": filters, "metric": PERFORMANCE_METRICS})
+        body = _analytics_get({"dimension": "LISTING", "filter": filters, "metric": metrics})
         all_rows.extend(_report_records(body, end[:4] + "-" + end[4:6] + "-" + end[6:]))
-    stored = _store_performance_rows(all_rows, end[:4] + "-" + end[4:6] + "-" + end[6:]) if all_rows else 0
+    if recovery_seller_id:
+        from .listing_recovery import store_traffic
+
+        store_traffic(recovery_seller_id, end_day, all_rows, listing_ids)
+        stored = len(listing_ids)
+    else:
+        stored = _store_performance_rows(all_rows, end[:4] + "-" + end[4:6] + "-" + end[6:]) if all_rows else 0
     return {"requested": len(listing_ids), "batches": (len(listing_ids) + 199) // 200, "records": len(all_rows), "stored": stored, "days": days, "source": "ebay_analytics"}
 
 
@@ -1356,13 +1379,14 @@ def _start_background_job(
     *,
     run_in_web_thread: bool = True,
     seller_id: str | None = None,
+    job_id: str | None = None,
 ) -> dict[str, Any]:
     init_db()
-    job_id = str(uuid.uuid4())
+    job_id = job_id or str(uuid.uuid4())
     now = utc_now()
     with connect() as db:
         db.execute(
-            "INSERT INTO commerce_jobs(id,kind,status,progress,result_json,error,created_at,updated_at,seller_id) VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO commerce_jobs(id,kind,status,progress,result_json,error,created_at,updated_at,seller_id) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
             (job_id, kind, "queued", 0, _json(payload), "", now, now, seller_id),
         )
     if run_in_web_thread:
@@ -1429,6 +1453,10 @@ def run_job(job_id: str) -> dict[str, Any] | None:
     try:
         if kind == "active_import":
             result = import_active_listings(str(payload.get("sellerId") or "") or None)
+        elif kind == "listing_recovery":
+            from .listing_recovery import refresh
+
+            result = refresh(str(row["seller_id"]))
         elif kind == "performance_sync":
             result = sync_performance(payload.get("days", 30), payload.get("listingIds") or None)
         elif kind == "fulfillment_sync":
@@ -1732,7 +1760,7 @@ def requeue_stale_jobs(max_age_seconds: int = 900) -> int:
         for row in rows:
             if str(row["kind"]) not in {
                 "listing_analysis", "nvidia_vision", "nvidia_vision_batch",
-                "active_import", "performance_sync", "fulfillment_sync",
+                "active_import", "performance_sync", "fulfillment_sync", "listing_recovery",
                 "enrichment", "full_enrichment", "audit",
             }:
                 continue

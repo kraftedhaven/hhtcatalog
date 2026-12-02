@@ -219,6 +219,15 @@ async function commerceRequest(path, options = {}) {
     return body.result || body;
 }
 
+export function commerceRecovery(path = "", payload) {
+    const options = payload === undefined ? {} : {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+    };
+    return commerceRequest(`/api/commerce/recovery${path}`, options);
+}
+
 export function commerceDashboard() {
     return commerceRequest('/api/commerce/dashboard');
 }

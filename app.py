@@ -923,12 +923,44 @@ def commerce_rotation_approve():
         return jsonify({"error": str(exc)}), 400
 
 
+@app.get("/api/commerce/recovery")
+def commerce_recovery():
+    from hht_app import listing_recovery
+    return jsonify(result=listing_recovery.review(str(g.seller_id)))
+
+
+@app.post("/api/commerce/recovery/refresh")
+def commerce_recovery_refresh():
+    result = commerce_agent._start_background_job(
+        "listing_recovery", {}, run_in_web_thread=False, seller_id=str(g.seller_id),
+    )
+    return jsonify(result=result), 202
+
+
+@app.post("/api/commerce/recovery/<proposal_id>/<operation>")
+def commerce_recovery_record(proposal_id, operation):
+    from hht_app import listing_recovery
+    seller = str(g.seller_id)
+    try:
+        if operation == "approve":
+            listing_recovery.approve(seller, str(g.auth_user_id), proposal_id)
+        elif operation == "costs":
+            listing_recovery.save_costs(seller, proposal_id, request.get_json(silent=True) or {})
+        elif operation == "outcome":
+            listing_recovery.record_change(seller, proposal_id, request.get_json(silent=True) or {})
+        else:
+            return jsonify(error="Unknown recovery operation."), 404
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(result={"saved": True})
+
+
 @app.route("/api/commerce/jobs/<job_id>", methods=["GET"])
 def commerce_job(job_id):
     job = commerce_agent.active_import_job(job_id)
     if not job:
         return jsonify({"error": "Commerce job not found."}), 404
-    if job.get("kind") == "listing_analysis":
+    if job.get("kind") in {"listing_analysis", "listing_recovery"}:
         if str(job.get("seller_id") or "") != str(g.seller_id):
             return jsonify({"error": "Commerce job not found."}), 404
         job.pop("seller_id", None)

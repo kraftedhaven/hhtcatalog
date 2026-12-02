@@ -11,7 +11,7 @@ import os
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-from hht_app import commerce_agent
+from hht_app import commerce_agent, listing_recovery
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 
@@ -26,11 +26,15 @@ def run() -> None:
         concurrency,
         stale_after,
     )
+    next_schedule_check = 0.0
     with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="catalog-job") as executor:
         running = {}
         while True:
             try:
                 commerce_agent.init_db()
+                if time.monotonic() >= next_schedule_check:
+                    listing_recovery.enqueue_weekly()
+                    next_schedule_check = time.monotonic() + 60
                 recovered = commerce_agent.requeue_stale_jobs(stale_after)
                 if recovered:
                     logging.warning("Requeued %s stale Commerce Agent job(s)", recovered)
