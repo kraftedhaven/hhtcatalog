@@ -1299,22 +1299,35 @@ def inventory_batch_items(batch_id):
         return jsonify({"error": str(exc)}), 400
 
 
+def _validate_batch_item_ids(item_ids) -> list[str]:
+    if not isinstance(item_ids, list):
+        raise ValueError("itemIds must be an array of item IDs.")
+    for item_id in item_ids:
+        if not isinstance(item_id, str):
+            raise ValueError("itemIds must be an array of item IDs.")
+    return item_ids
+
+
+def _run_batch_analysis(batch_id: str, seller_id: str, body: dict):
+    item_ids = body.get("itemIds")
+    if body.get("workerQueue") is True:
+        valid_ids = _validate_batch_item_ids(item_ids)
+        retry_failed = _strict_json_bool(body.get("retryFailed"), "retryFailed")
+        return inventory_workspace.queue_workspace_analysis(
+            batch_id, seller_id, valid_ids, retry_failed=retry_failed
+        )
+    return inventory_workspace.start_workspace_analysis(batch_id, seller_id, item_ids)
+
+
 @app.route("/api/inventory/batches/<batch_id>/analyze", methods=["POST"])
 def inventory_batch_analyze(batch_id):
     seller_id = getattr(g, "seller_id", None)
     if not seller_id:
         return jsonify({"error": "Seller authentication is required."}), 401
-    body = request.get_json(silent=True) or {}
-    item_ids = body.get("itemIds")
+    raw_body = request.get_json(silent=True)
+    body = raw_body if isinstance(raw_body, dict) else {}
     try:
-        if body.get("workerQueue") is True:
-            if not isinstance(item_ids, list) or not all(isinstance(item_id, str) for item_id in item_ids):
-                raise ValueError("itemIds must be an array of item IDs.")
-            result = inventory_workspace.queue_workspace_analysis(
-                batch_id, str(seller_id), item_ids, retry_failed=_strict_json_bool(body.get("retryFailed"), "retryFailed")
-            )
-        else:
-            result = inventory_workspace.start_workspace_analysis(batch_id, str(seller_id), item_ids)
+        result = _run_batch_analysis(batch_id, str(seller_id), body)
         return jsonify({"result": result}), 202
     except (KeyError, ValueError) as exc:
         return jsonify({"error": str(exc)}), 400
