@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { applyClientItemRules, CATEGORY_OPTIONS, EMPTY_ITEM, listingReadiness, normalizeClientItem, normalizeClientPayloadItem } from './ebay.js';
+import { applyClientItemRules, CATEGORY_OPTIONS, EMPTY_ITEM, listingReadiness, normalizeClientItem, normalizeClientPayloadItem, reviewAspectId } from './ebay.js';
 
 test('normalizeClientItem restores ebay field defaults for outgoing payloads', () => {
     const result = normalizeClientItem({ title: 'Coach Tote', price: '49.99', cat: '169291' });
@@ -86,4 +86,9 @@ test('listing readiness highlights sell-through details without inventing facts'
     assert.equal(result.score, 100);
     assert.equal(result.completeCount, result.totalCount);
     assert.ok(result.checks.every((check) => check.complete));
+});
+
+test('reviewAspectId normalizes eBay aspect labels into stable anchor IDs', () => {
+    assert.equal(reviewAspectId('Country/Region of Manufacture'), 'review-aspect-country-region-of-manufacture');
+    assert.equal(reviewAspectId('  Sleeve Length '), 'review-aspect-sleeve-length');
 });

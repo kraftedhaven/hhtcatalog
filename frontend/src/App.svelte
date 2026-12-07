@@ -26,10 +26,12 @@
         applyClientItemRules,
         CATEGORY_OPTIONS,
         EMPTY_ITEM,
+        reviewAspectId,
     } from "$lib/ebay";
     import CommerceAgent from "$lib/components/CommerceAgent.svelte";
     import InventoryWorkspace from "$lib/components/InventoryWorkspace.svelte";
     import AuthGate from "$lib/components/AuthGate.svelte";
+    import ListingDraftPreview from "$lib/components/ListingDraftPreview.svelte";
 
     const emptyItem = EMPTY_ITEM;
     const draftMinItems = 3;
@@ -55,6 +57,18 @@
     let selectedPhotoIds = [];
     let dragActive = false;
     let stagingInput;
+    let reviewOriginal = null;
+    let reviewRevision = 0;
+    const editableReviewFields = Object.keys(emptyItem).filter((key) => key !== "pic");
+
+    function reviewChanges(candidate, original) {
+        if (!original) return {};
+        return Object.fromEntries(editableReviewFields
+            .filter((key) => JSON.stringify(candidate[key]) !== JSON.stringify(original[key]))
+            .map((key) => [key, candidate[key]]));
+    }
+
+    $: reviewHasEdits = Object.keys(reviewChanges(item, reviewOriginal)).length > 0;
     let item = load("hht_current_item", emptyItem);
     let queue = load("hht_queue", []);
     let analysisJobs = load("hht_analysis_jobs", []);
@@ -176,18 +190,10 @@
     $: persist("hht_current_item", item);
     $: reviewNotes = sellerReviewNotes(item);
     $: itemReviewFindings = getReviewFindings(item);
-    $: visibleCategoryFields = categoryFields.filter(
-        (field) => !canonicalAspectKeys[aspectKey(field.name)],
-    );
     $: ebaySpecificFields = [
-        ...canonicalEbayFields.map(
-            (base) =>
-                categoryFields.find(
-                    (field) => aspectKey(field.name) === aspectKey(base.name),
-                ) || base,
-        ),
-        ...visibleCategoryFields,
-    ];
+        ...categoryFields,
+        ...canonicalEbayFields.filter((base) => !categoryFields.some((field) => canonicalAspectKeys[aspectKey(field.name)] === base.key)),
+    ].sort((a, b) => Number(b.required) - Number(a.required));
     $: selectedStagingPhotos = stagingPhotos.filter(
         (photo) => selectedPhotoIds.includes(photo.id) && !photo.processed,
     );
@@ -323,46 +329,46 @@
         const photoUrls = (workspaceItem.photos || [])
             .map((p) => p.previewUrl || p.storageUrl)
             .filter(Boolean);
-        item = normalizeForForm({
+        item = {
             ...emptyItem,
             ...listing,
+            cat: String(listing.cat || ""),
+            cid: String(listing.cid || ""),
             pic: photoUrls.join(" "),
+            pricingOptions: workspaceItem.pricingOptions,
             inventoryItemId: workspaceItem.id,
             inventoryBatchId: workspaceItem.batchId,
             photoAssets: (workspaceItem.photos || []).map((p) => ({
                 id: p.photoAssetId,
                 ebayUrl: p.storageUrl || p.previewUrl,
             })),
-        });
+        };
+        reviewOriginal = structuredClone(item);
+        categoryQuery = item.categoryName || "";
+        categorySuggestions = [];
+        categoryNotice = "";
+        void loadCategoryFields(item.cat);
+        error = "";
+        status = "";
         tab = "edit";
-        status = `Loaded workspace item ${workspaceItem.id.slice(0, 8)} into Review form.`;
+        window.scrollTo(0, 0);
     }
 
     async function saveReviewItemToWorkspace() {
         if (!item.inventoryItemId) return;
         loading = true;
         try {
-            await inventoryPatchItem(item.inventoryItemId, {
-                title: item.title,
-                price: item.price,
-                cat: item.cat,
-                brand: item.brand,
-                size: item.size,
-                color: item.color,
-                dept: item.dept,
-                type: item.type,
-                model: item.model,
-                style: item.style,
-                notes: item.notes,
-                desc: item.desc,
-                cid: item.cid,
-                cnote: item.cnote,
-                mat: item.mat,
-                madeIn: item.madeIn,
-                sellerConfirmed: true,
-            });
-            status =
-                "Item successfully updated in Inventory Workspace database.";
+            const patch = reviewChanges(item, reviewOriginal);
+            if (!Object.keys(patch).length) return;
+            const submitted = structuredClone(item);
+            const saved = await inventoryPatchItem(submitted.inventoryItemId, patch);
+            if (item.inventoryItemId !== submitted.inventoryItemId) return;
+            const newerEdits = reviewChanges(item, submitted);
+            reviewOriginal = { ...submitted, ...saved.listing, pricingOptions: saved.pricingOptions };
+            item = { ...reviewOriginal, ...newerEdits };
+            reviewOriginal = structuredClone(reviewOriginal);
+            reviewRevision += 1;
+            status = "Listing saved to Inventory Workspace.";
         } catch (err) {
             error =
                 err?.message || "Failed to update item in workspace database.";
@@ -1046,26 +1052,24 @@
 
     async function loadCategoryFields(categoryId = item.cat) {
         const id = String(categoryId || "").trim();
-        if (!id) {
-            categoryFields = [];
-            return;
-        }
-        categoryLoading = true;
         categoryFields = [];
+        item = { ...item, categoryRequiredAspects: undefined };
+        if (!id) return;
+        categoryLoading = true;
         try {
             const result = await ebayCategoryAspects(id);
             if (item.cat === id) {
                 categoryFields = result.fields || [];
                 item = {
                     ...item,
-                    categoryRequiredAspects: result.requiredAspects || [],
+                    categoryRequiredAspects: result.status === "ok" ? result.requiredAspects || [] : undefined,
                 };
                 categoryNotice = result.message || "";
             }
         } catch (err) {
             categoryFields = [];
             if (item.cat === id) {
-                item = { ...item, categoryRequiredAspects: [] };
+                item = { ...item, categoryRequiredAspects: undefined };
                 categoryNotice =
                     err.message || "eBay category fields are unavailable.";
             }
@@ -1086,13 +1090,13 @@
         await loadCategoryFields(suggestion.categoryId);
     }
 
-    function categoryFieldValue(name) {
+    function categoryFieldValue(name, candidate = item) {
         const key = canonicalAspectKeys[aspectKey(name)];
-        return key ? item[key] || "" : item.itemSpecifics?.[name] || "";
+        return key ? candidate[key] || "" : candidate.itemSpecifics?.[name] || "";
     }
 
-    function categoryFieldValues(name) {
-        return String(categoryFieldValue(name) || "")
+    function categoryFieldValues(name, candidate = item) {
+        return String(categoryFieldValue(name, candidate) || "")
             .split("|")
             .map((value) => value.trim())
             .filter(Boolean);
@@ -1832,6 +1836,7 @@
 
         {#if tab === "workspace"}
             <InventoryWorkspace
+                initialBatchId={item.inventoryBatchId || ""}
                 onSwitchToListingOptimization={() => (tab = "commerce")}
                 onOpenFullReview={openWorkspaceItemInReview}
             />
@@ -2054,6 +2059,7 @@
 
         {#if tab === "edit"}
             {#if item.inventoryItemId}
+                <ListingDraftPreview {item} revision={reviewRevision} hasEdits={reviewHasEdits} />
                 <div
                     class="wide notice info"
                     style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;"
@@ -2074,7 +2080,7 @@
                         <button
                             type="button"
                             class="primary"
-                            disabled={loading}
+                            disabled={loading || !reviewHasEdits}
                             on:click={saveReviewItemToWorkspace}
                             >{loading
                                 ? "Saving..."
@@ -2164,6 +2170,7 @@
                 </div>
                 <label class="field wide"
                     ><span>Title <em>{titleLength}/80</em></span><input
+                        id="review-title"
                         bind:value={item.title}
                         maxlength="80"
                     /></label
@@ -2216,6 +2223,7 @@
                 {/if}
                 <label class="field"
                     ><span>Price</span><input
+                        id="review-price"
                         bind:value={item.price}
                         inputmode="decimal"
                     /></label
@@ -2228,6 +2236,7 @@
                 >
                 <label class="field"
                     ><span>Quantity</span><input
+                        id="review-quantity"
                         bind:value={item.quantity}
                         inputmode="numeric"
                         placeholder="1"
@@ -2241,6 +2250,7 @@
                 >
                 <label class="field"
                     ><span>Condition ID (cid)</span><select
+                        id="review-condition"
                         bind:value={item.cid}
                         ><option value="1000">1000 New with Tags</option><option
                             value="1500">1500 New without Tags</option
@@ -2251,7 +2261,10 @@
                         ></select
                     ></label
                 >
-                <div class="wide category-panel">
+                <label class="field wide"><span>Condition description</span>
+                    <textarea id="review-condition-note" bind:value={item.cnote} rows="3"></textarea>
+                </label>
+                <div id="review-category" class="wide category-panel">
                     <div class="category-head">
                         <div>
                             <strong>eBay category and required fields</strong>
@@ -2261,7 +2274,7 @@
                                 and recommended item specifics.
                             </p>
                         </div>
-                        {#if item.cat}<span>Selected ID: {item.cat}</span>{/if}
+                        {#if item.cat}<span>{item.categoryName || CATEGORY_OPTIONS.find((option) => option.value === item.cat)?.label || "Selected category"} · {item.cat}</span>{/if}
                     </div>
                     <div class="category-search">
                         <input
@@ -2287,11 +2300,13 @@
                         ><select
                             bind:value={item.cat}
                             on:change={() => {
-                                item = applyClientRules(item);
+                                item = { ...item, categoryName: "" };
                                 loadCategoryFields(item.cat);
                             }}
                             ><option value="">Choose a category</option
-                            >{#each CATEGORY_OPTIONS as option}<option
+                            >{#if item.cat && !CATEGORY_OPTIONS.some((option) => option.value === item.cat)}
+                                <option value={item.cat}>{item.categoryName || item.cat}</option>
+                            {/if}{#each CATEGORY_OPTIONS as option}<option
                                     value={option.value}>{option.label}</option
                                 >{/each}</select
                         ></label
@@ -2318,6 +2333,7 @@
                     {/if}
                 </div>
                 <section
+                    id="review-specifics"
                     class="wide dynamic-aspects ebay-specifics"
                     aria-label="eBay item specifics editor"
                 >
@@ -2338,8 +2354,8 @@
                             >{/if}
                     </div>
                     <div class="form aspect-grid">
-                        {#each ebaySpecificFields as field}
-                            <div class="field">
+                        {#each ebaySpecificFields as field (field.name)}
+                            <div class="field" id={reviewAspectId(field.name)}>
                                 <span
                                     >{field.name}
                                     {#if field.required}<em class="required"
@@ -2355,7 +2371,7 @@
                                                 ><input
                                                     type="checkbox"
                                                     checked={categoryFieldValues(
-                                                        field.name,
+                                                        field.name, item,
                                                     ).includes(value)}
                                                     on:change={(event) =>
                                                         toggleCategoryFieldValue(
@@ -2371,7 +2387,7 @@
                                     <small>Choose all that apply.</small>
                                 {:else if field.values?.length && field.values.length <= 40}
                                     <select
-                                        value={categoryFieldValue(field.name)}
+                                        value={categoryFieldValue(field.name, item)}
                                         on:change={(event) =>
                                             updateCategoryField(
                                                 field.name,
@@ -2387,7 +2403,7 @@
                                     </select>
                                 {:else}
                                     <input
-                                        value={categoryFieldValue(field.name)}
+                                        value={categoryFieldValue(field.name, item)}
                                         on:input={(event) =>
                                             updateCategoryField(
                                                 field.name,
@@ -2404,14 +2420,15 @@
                             live required and recommended aspects.
                         </p>{/if}
                 </section>
-                <label class="field wide"
+                {#if !item.inventoryItemId}<label class="field wide"
                     ><span>PicURL</span><input
                         bind:value={item.pic}
                         placeholder="[SELLER TO ADD IMAGE URLS]"
                     /></label
-                >
+                >{/if}
                 <label class="field wide"
                     ><span>Description HTML</span><textarea
+                        id="review-description"
                         bind:value={item.desc}
                         rows="8"
                     ></textarea></label
@@ -2428,9 +2445,12 @@
                         on:click={() => (item.desc = description(item))}
                         >Generate description</button
                     >
-                    <button class="primary" type="button" on:click={addToQueue}
-                        >Add reviewed item to queue</button
-                    >
+                    {#if item.inventoryItemId}
+                        <button class="primary" type="button" disabled={loading || !reviewHasEdits} on:click={saveReviewItemToWorkspace}>Save listing</button>
+                        <button type="button" on:click={() => (tab = "workspace")}>Back to Workspace</button>
+                    {:else}
+                        <button class="primary" type="button" on:click={addToQueue}>Add reviewed item to queue</button>
+                    {/if}
                 </div>
             </section>
         {/if}
@@ -2530,15 +2550,7 @@
                         </div>
                     {/each}
                     <div class="actions">
-                        <button
-                            class="primary"
-                            disabled={draftLoading ||
-                                approvedDraftQueue().length < draftMinItems}
-                            on:click={() => sendDraftQueue()}
-                            >{draftLoading
-                                ? "Sending..."
-                                : `Send approved drafts now (${draftMinItems}+ items)`}</button
-                        >
+                        <button type="button" disabled>Draft submission disabled</button>
                         {#if queue.some((entry) => entry.ebayFeedTaskId)}
                             <button
                                 type="button"
@@ -2783,4 +2795,9 @@
 </AuthGate>
 
 <style>
+    @media (max-width: 640px) {
+        .shell .form input:not([type="checkbox"]), .shell .form textarea, .shell .form select { font-size: 16px; }
+        .shell .form button { min-height: 44px; }
+    }
+
 </style>

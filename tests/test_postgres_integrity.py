@@ -49,7 +49,33 @@ class PostgresIntegrityTests(unittest.TestCase):
             with commerce_agent.connect() as db:
                 db.execute("DELETE FROM inventory_submissions WHERE seller_id = ?", (self.pg_seller,))
                 db.execute("DELETE FROM inventory_batches WHERE seller_id = ?", (self.pg_seller,))
+                db.execute("DELETE FROM commerce_jobs WHERE seller_id = ?", (self.pg_seller,))
                 db.execute("DELETE FROM sellers WHERE id = ?", (self.pg_seller,))
+
+    def test_disposable_postgresql_mobile_queue_claims_once(self):
+        batch = inventory_workspace.create_batch(self.pg_seller, name="PG Mobile Queue", grouping_mode="1")
+        inventory_workspace.register_batch_photos(batch["id"], self.pg_seller, [
+            {"filename": "pg-queue.jpg", "storageUrl": "https://example.com/pg-queue.jpg"},
+        ])
+        item = inventory_workspace.list_batch_items(batch["id"], self.pg_seller)[0]
+
+        def queue_item():
+            return inventory_workspace.queue_workspace_analysis(batch["id"], self.pg_seller, [item["id"]])
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(queue_item)
+            second = executor.submit(queue_item)
+            outcomes = [first.result(), second.result()]
+
+        self.assertEqual(sum(result["queuedCount"] for result in outcomes), 1)
+        job_id = next(result["jobIds"][0] for result in outcomes if result["jobIds"])
+        queued = inventory_workspace.get_item(item["id"], self.pg_seller)
+        self.assertEqual(queued["workflowStatus"], "analysis_queued")
+        self.assertEqual(queued["analysisJobId"], job_id)
+        self.assertEqual(commerce_agent.active_import_job(job_id, self.pg_seller)["status"], "queued")
+        self.assertEqual(
+            inventory_workspace.queue_workspace_analysis(batch["id"], self.pg_seller, [item["id"]], retry_failed=True)["queuedCount"], 0,
+        )
 
     def test_disposable_postgresql_grouping_moves_merges_invalidation_and_csv_export(self):
         """Execute photo moves, donor sync, merges, boolean approval invalidation, and manual CSV export on PostgreSQL."""
