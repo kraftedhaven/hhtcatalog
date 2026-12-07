@@ -41,7 +41,8 @@ from .ebay_feed import (
     validate_draft_photo_urls,
 )
 from .market_metrics import INSUFFICIENT_MARKET_MESSAGE, pricing_recommendation, sold_price_summary
-from .schema import _draft_sku, fit_title, normalize_listing
+from .photo_storage import local_dev_storage_enabled, read_local_dev_photo_bytes
+from .schema import _draft_sku, fit_title, is_bag_listing, normalize_listing
 from .title_optimizer import optimize_title
 
 logger = logging.getLogger(__name__)
@@ -1139,6 +1140,22 @@ _PRESERVED_ENRICHMENT_KEYS = (
     "quantity",
     "upc",
     "notes",
+    "tagReadings",
+    "conditionIssues",
+    "photoRoles",
+    "uncertainFields",
+    "needsReview",
+    "photoAnalysisSummary",
+    "fieldEvidence",
+    "attributeEvidence",
+    "suggestedCoverPhotoIndex",
+    "suggestedCoverPhotoId",
+    "suggestedCoverReason",
+    "auditDiscrepancies",
+    "auditMissedFields",
+    "auditVisibleFlaws",
+    "auditTagText",
+    "researchClues",
 )
 
 
@@ -1166,6 +1183,122 @@ def _saved_desc_value(listing: dict[str, Any], provenance: dict[str, Any], modif
     if isinstance(desc_prov, dict) and desc_prov.get("sellerConfirmed"):
         return raw_desc
     return raw_desc if raw_desc.strip() else None
+
+
+_EDITABLE_ATTRIBUTE_BLANK_KEYS = (
+    "brand", "model", "size", "color", "dept", "type", "style", "theme",
+    "mat", "pat", "slv", "nk", "sea", "occ", "st", "vin", "madeIn", "serialNumber", "measurements",
+)
+
+
+def _clear_confirmed_uncertainty(
+    listing: dict[str, Any], provenance: dict[str, Any], confirmed_fields: set[str]
+) -> None:
+    if not confirmed_fields:
+        return
+    field_ev = listing.get("fieldEvidence") if isinstance(listing.get("fieldEvidence"), dict) else None
+    for fname in confirmed_fields:
+        entry = provenance.get(fname)
+        if isinstance(entry, dict):
+            entry["uncertain"] = False
+            entry["needsConfirmation"] = False
+        if field_ev and isinstance(field_ev.get(fname), dict):
+            field_ev[fname]["uncertain"] = False
+            field_ev[fname]["needsConfirmation"] = False
+            field_ev[fname]["sellerConfirmed"] = True
+            val = listing.get(fname)
+            if str(val or "").strip():
+                field_ev[fname]["value"] = val
+    raw_uncertain = listing.get("uncertainFields")
+    if isinstance(raw_uncertain, list):
+        listing["uncertainFields"] = [
+            item for item in raw_uncertain
+            if isinstance(item, dict) and str(item.get("field") or "") not in confirmed_fields
+        ]
+        summary = listing.get("photoAnalysisSummary")
+        if isinstance(summary, dict):
+            summary["uncertainFieldCount"] = len(listing["uncertainFields"])
+
+
+def _expand_alias_fields(fields: set[str]) -> set[str]:
+    expanded = set(fields)
+    if "cat" in expanded or "categoryName" in expanded:
+        expanded.update({"cat", "categoryName"})
+    if "cid" in expanded or "condition" in expanded:
+        expanded.update({"cid", "condition"})
+    return expanded
+
+
+def _strip_not_visible_placeholders(
+    listing: dict[str, Any], keep_blank: set[str] | None = None
+) -> None:
+    targets = keep_blank if keep_blank is not None else set(_EDITABLE_ATTRIBUTE_BLANK_KEYS)
+    for key in targets:
+        val = str(listing.get(key) or "").strip()
+        if val.casefold() in {"not visible", "unknown"}:
+            listing[key] = ""
+
+
+def _is_allowed_photo_fetch_url(url: str) -> bool:
+    clean = str(url or "").strip().lower()
+    if clean.startswith("https://"):
+        return True
+    return local_dev_storage_enabled() and "/api/dev-photos/" in clean
+
+
+_MODIFIED_SPECIFIC_LABELS = {
+    "brand": "Brand",
+    "size": "Size",
+    "color": "Color",
+    "dept": "Department",
+    "type": "Type",
+    "style": "Style",
+    "theme": "Theme",
+    "mat": "Material",
+    "pat": "Pattern",
+    "vin": "Vintage",
+    "madeIn": "Made In",
+    "model": "Model",
+    "slv": "Sleeve Length",
+    "nk": "Neckline",
+    "sea": "Season",
+    "occ": "Occasion",
+    "st": "Size Type",
+}
+
+
+def _sync_specifics_for_modified_fields(listing: dict[str, Any], modified_fields: set[str]) -> None:
+    """Keep itemSpecifics aligned when the seller edits or confirms canonical fields."""
+    if not modified_fields or "itemSpecifics" in modified_fields:
+        return
+    raw_specs = listing.get("itemSpecifics")
+    if not isinstance(raw_specs, dict):
+        raw_specs = {}
+    specs = dict(raw_specs)
+    lower_lookup = {str(k).casefold(): str(k) for k in specs}
+    for field in modified_fields:
+        label = _MODIFIED_SPECIFIC_LABELS.get(field)
+        if not label:
+            continue
+        existing_key = lower_lookup.get(label.casefold()) or label
+        val = str(listing.get(field) or "").strip()
+        if not val or val.casefold() in {"not visible", "unknown", "n/a", "none"}:
+            specs.pop(existing_key, None)
+        else:
+            specs[existing_key] = val[:65]
+    listing["itemSpecifics"] = specs
+
+
+def _missing_required_fields(listing: dict[str, Any]) -> list[str]:
+    required = ("title", "price", "cat") if is_bag_listing(listing) else ("title", "price", "cat", "size")
+    missing = [f for f in required if not str(listing.get(f) or "").strip()]
+    try:
+        if "price" not in missing and float(listing.get("price") or 0) <= 0:
+            missing.append("price")
+    except (TypeError, ValueError):
+        if "price" not in missing:
+            missing.append("price")
+    return missing
 
 
 def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str, Any]:
@@ -1239,15 +1372,11 @@ def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str,
         }
 
     # Handle explicit seller confirmations
+    confirmed_now = _expand_alias_fields(modified_fields)
     confirm_field = patch.get("confirmField")
     if confirm_field:
-        targets = [str(confirm_field)]
-        if confirm_field == "condition":
-            targets.append("cid")
-        elif confirm_field == "cid":
-            targets.append("condition")
-        elif confirm_field == "cat":
-            targets.append("categoryName")
+        targets = _expand_alias_fields({str(confirm_field)})
+        confirmed_now.update(targets)
         for target_field in targets:
             if isinstance(provenance.get(target_field), dict):
                 provenance[target_field]["sellerConfirmed"] = True
@@ -1260,9 +1389,20 @@ def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str,
                 }
 
     if patch.get("confirmAll") is True:
-        for f in provenance.values():
+        for k, f in provenance.items():
             if isinstance(f, dict):
                 f["sellerConfirmed"] = True
+                confirmed_now.add(str(k))
+        if isinstance(listing.get("uncertainFields"), list):
+            for u in listing["uncertainFields"]:
+                if isinstance(u, dict) and u.get("field"):
+                    confirmed_now.add(str(u["field"]))
+
+    _clear_confirmed_uncertainty(listing, provenance, confirmed_now)
+    blank_before = {
+        k for k in _EDITABLE_ATTRIBUTE_BLANK_KEYS
+        if str(listing.get(k) or "").strip().casefold() in {"", "not visible", "unknown"}
+    }
 
     # Preserve seller edits before normalization
     seller_edited_title = bool(listing.get("sellerEditedTitle"))
@@ -1274,9 +1414,11 @@ def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str,
     saved_desc = _saved_desc_value(listing, provenance, modified_fields)
 
     # Auto-normalize listing attributes while preserving Commerce Agent metadata
+    _sync_specifics_for_modified_fields(listing, modified_fields)
     preserved_meta = _extract_preserved_metadata(listing)
     listing = normalize_listing(listing)
     _restore_preserved_metadata(listing, preserved_meta)
+    _strip_not_visible_placeholders(listing, blank_before)
 
     # Restore exact seller-edited or previously analyzed values
     if seller_edited_title and saved_title:
@@ -1301,7 +1443,7 @@ def patch_item(item_id: str, seller_id: str, patch: dict[str, Any]) -> dict[str,
 
     # Evaluate workflow status transition
     # Required fields must exist and pass validation
-    has_required = all(bool(str(listing.get(f) or "").strip()) for f in ("title", "price", "cat", "size"))
+    has_required = not _missing_required_fields(listing)
     all_confirmed = all(
         provenance.get(f, {}).get("sellerConfirmed") is True for f in ("title", "price")
     )
@@ -1387,7 +1529,7 @@ def validate_items(item_ids: list[str], seller_id: str) -> dict[str, Any]:
         taxonomy = validate_listing(listing, timeout=2.0)
         validation = check_listing_rules(listing, photo_count, taxonomy)
 
-        has_required = all(bool(str(listing.get(f) or "").strip()) for f in ("title", "price", "cat", "size"))
+        has_required = not _missing_required_fields(listing)
         all_confirmed = all(
             item["provenance"].get(f, {}).get("sellerConfirmed") is True for f in ("title", "price")
         )
@@ -1438,11 +1580,17 @@ def approve_items(item_ids: list[str], seller_id: str) -> dict[str, Any]:
 
         blocking = [f for f in validation.get("findings", []) if f.get("rule") != "taxonomy_unverified"]
         is_valid = len(blocking) == 0
-        has_required = all(bool(str(listing.get(f) or "").strip()) for f in ("title", "price", "cat", "size"))
-        if not is_valid or not has_required:
+        missing_fields = _missing_required_fields(listing)
+        if not is_valid or missing_fields:
+            reasons = []
+            if missing_fields:
+                reasons.append(f"Missing required field(s): {', '.join(missing_fields)}")
+            if blocking:
+                reasons.extend(str(f.get("message") or f.get("rule") or "") for f in blocking if f.get("message"))
             rejected.append({
                 "itemId": item_id,
-                "reason": "Item failed validation rules or is missing required fields (title, price, category, size).",
+                "missingFields": missing_fields,
+                "reason": "; ".join(reasons) or "Item failed validation rules or is missing required fields.",
                 "findings": blocking,
             })
             continue
@@ -1505,7 +1653,11 @@ def prepopulate_item_from_analysis(
         return item
     listing = dict(item["listing"])
     provenance = dict(item["provenance"])
-    ai_listing = analysis_result.get("listing", {}) if isinstance(analysis_result, dict) else {}
+    ai_listing = (
+        analysis_result.get("listing", {})
+        if isinstance(analysis_result, dict) and "listing" in analysis_result
+        else (analysis_result if isinstance(analysis_result, dict) else {})
+    )
 
     with connect() as db:
         conf_row = db.execute(
@@ -1551,11 +1703,44 @@ def prepopulate_item_from_analysis(
             listing[k] = v
             if k in provenance and isinstance(provenance[k], dict):
                 provenance[k]["sellerConfirmed"] = True
+        _clear_confirmed_uncertainty(listing, provenance, seller_edited_keys)
 
     listing["analysisStatus"] = "complete"
     listing.pop("analysisError", None)
     if "desc" not in seller_edited_keys and ai_listing.get("desc") and not listing.get("desc"):
         listing["desc"] = ai_listing["desc"]
+    _strip_not_visible_placeholders(
+        listing,
+        {k for k in _EDITABLE_ATTRIBUTE_BLANK_KEYS if k not in seller_edited_keys},
+    )
+
+    cover_target_id = ""
+    if "coverPhoto" not in seller_edited_keys and item.get("photos"):
+        photos_list = item["photos"]
+        cand_id = str(listing.get("suggestedCoverPhotoId") or "").strip()
+        if cand_id and any(p.get("id") == cand_id for p in photos_list):
+            cover_target_id = cand_id
+        else:
+            raw_cidx = listing.get("suggestedCoverPhotoIndex")
+            if raw_cidx is not None and str(raw_cidx).isdigit():
+                cidx = int(raw_cidx)
+                if 1 <= cidx <= len(photos_list):
+                    cover_target_id = str(photos_list[cidx - 1].get("id") or "")
+        if cover_target_id and cover_target_id != str(photos_list[0].get("id") or ""):
+            reordered_urls = []
+            reordered_photos = sorted(
+                photos_list,
+                key=lambda p: (0 if str(p.get("id") or "") == cover_target_id else 1, int(p.get("position") or 0)),
+            )
+            for p in reordered_photos:
+                u = _photo_image_url(p)
+                if u:
+                    reordered_urls.append(u)
+            if reordered_urls:
+                listing["pic"] = " ".join(reordered_urls)
+                listing["coverUrl"] = reordered_urls[0]
+        else:
+            cover_target_id = ""
 
     # Validate
     validation = check_listing_rules(listing, item["photoCount"], {})
@@ -1580,6 +1765,9 @@ def prepopulate_item_from_analysis(
                 item["updatedAt"],
             ),
         )
+        if getattr(updated, "rowcount", 0) != 0 and cover_target_id:
+            ordered_ids = [cover_target_id, *[str(p["id"]) for p in item["photos"] if str(p["id"]) != cover_target_id]]
+            _assign_photos_to_item(db, item["batchId"], seller_id, item_id, ordered_ids, cover_target_id, now)
 
     if updated.rowcount == 0:
         if attempts <= 1:
@@ -1715,9 +1903,13 @@ def fetch_workspace_analysis_images(photos: list[dict[str, Any]], item_id: str) 
     def _fetch_photo(p: dict[str, Any]) -> dict[str, Any] | None:
         url = str(p.get("storageUrl") or p.get("previewUrl") or "").strip()
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": "HHT-Commerce-Agent/1.0"})
-            with urllib.request.urlopen(request, timeout=10) as response:
-                data = response.read(12 * 1024 * 1024 + 1)
+            local_bytes = read_local_dev_photo_bytes(url)
+            if local_bytes is not None:
+                data = local_bytes
+            else:
+                request = urllib.request.Request(url, headers={"User-Agent": "HHT-Commerce-Agent/1.0"})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    data = response.read(12 * 1024 * 1024 + 1)
             if len(data) > 12 * 1024 * 1024:
                 raise ValueError("Photo exceeds the analysis size limit.")
             if data:
@@ -1725,6 +1917,9 @@ def fetch_workspace_analysis_images(photos: list[dict[str, Any]], item_id: str) 
                     "data": data,
                     "mimeType": "image/jpeg",
                     "filename": str(p.get("originalFilename") or "photo.jpg"),
+                    "photoId": str(p.get("id") or ""),
+                    "position": int(p.get("position") or 0),
+                    "isCover": bool(p.get("isCover")),
                 }
         except Exception as exc:
             logger.warning("Workspace photo download failed for item %s: %s", item_id, type(exc).__name__)
@@ -1817,7 +2012,7 @@ def start_workspace_analysis(
 
         photos = [
             p for p in (item.get("photos") or [])[:5]
-            if str(p.get("storageUrl") or p.get("previewUrl") or "").strip().lower().startswith("https://")
+            if _is_allowed_photo_fetch_url(str(p.get("storageUrl") or p.get("previewUrl") or ""))
         ]
 
         images = fetch_workspace_analysis_images(photos, item["id"])
@@ -1954,6 +2149,25 @@ def _build_submission_snapshot(item: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy(listing)
 
 
+def _build_ebay_data_needed(snapshot: dict[str, Any], metadata: dict[str, Any] | None) -> dict[str, Any]:
+    pricing_needs: list[str] = []
+    sold = snapshot.get("soldComparableSummary") if isinstance(snapshot.get("soldComparableSummary"), dict) else {}
+    active = snapshot.get("activeListingEstimate") if isinstance(snapshot.get("activeListingEstimate"), dict) else {}
+    if not sold or sold.get("status") != "ok":
+        pricing_needs.append("Sold comparables (`SOLD_COMPS_API_URL` or Terapeak CSV)")
+    if not active or int(active.get("sampleSize") or 0) <= 0:
+        pricing_needs.append("Live eBay active comps (`EBAY_CLIENT_ID` + `EBAY_CLIENT_SECRET` Browse API)")
+
+    category_needs: list[str] = []
+    if not metadata or metadata.get("status") != "ok":
+        category_needs.append("Live eBay leaf category verification and required item specifics (`EBAY_TAXONOMY_ENABLED=true` with eBay credentials)")
+    return {
+        "pricing": pricing_needs,
+        "category": category_needs,
+        "liveEbayConfigured": bool(metadata and metadata.get("status") == "ok") and not pricing_needs,
+    }
+
+
 def preview_workspace_draft(item_id: str, seller_id: str) -> dict[str, Any]:
     from .ebay_drafts import missing_draft_config
     from .seller_hub_draft_template import preview_seller_hub_draft
@@ -1970,6 +2184,12 @@ def preview_workspace_draft(item_id: str, seller_id: str) -> dict[str, Any]:
         result["issues"].append({"field": "Condition description", "message": "Describe the condition of the used item."})
     result["missingPolicies"] = missing_draft_config()
     result["taxonomyAvailable"] = bool(metadata)
+    result["photos"] = item.get("photos", [])
+    result["suggestedCoverPhotoId"] = str(snapshot.get("suggestedCoverPhotoId") or "")
+    result["suggestedCoverPhotoIndex"] = snapshot.get("suggestedCoverPhotoIndex")
+    result["suggestedCoverReason"] = str(snapshot.get("suggestedCoverReason") or "")
+    result["coverConfirmedBySeller"] = bool((item.get("provenance") or {}).get("coverPhoto", {}).get("sellerConfirmed"))
+    result["ebayDataNeeded"] = _build_ebay_data_needed(snapshot, metadata)
     return result
 
 
@@ -2575,6 +2795,9 @@ def _hamming(left: str, right: str) -> int:
 
 def _fetch_photo_bytes(photo: dict[str, Any]) -> tuple[bytes | None, str, str]:
     url = str(photo.get("storageUrl") or photo.get("previewUrl") or photo.get("ebay_url") or "").strip()
+    local_bytes = read_local_dev_photo_bytes(url)
+    if local_bytes is not None:
+        return local_bytes, "ok", ""
     if not url.startswith("https://"):
         return None, "inaccessible", "Stored photo has no accessible HTTPS URL."
     try:
@@ -2885,6 +3108,24 @@ def update_item_photos(
         _assign_photos_to_item(db, item["batchId"], seller_id, item_id, [str(p) for p in photo_ids], cover_photo_id, now)
         _sync_item_photos_to_listing(db, item_id, seller_id, now)
         _invalidate_approval(db, item_id, seller_id, now)
+
+        if cover_photo_id:
+            prov_row = db.execute(
+                "SELECT provenance_json FROM inventory_items WHERE id = ? AND seller_id = ?",
+                (item_id, seller_id),
+            ).fetchone()
+            if prov_row:
+                next_prov = _decode(prov_row["provenance_json"], {})
+                next_prov["coverPhoto"] = {
+                    "source": "seller_input",
+                    "confidence": "high",
+                    "evidence": "Seller selected cover photo",
+                    "sellerConfirmed": True,
+                }
+                db.execute(
+                    "UPDATE inventory_items SET provenance_json = ? WHERE id = ? AND seller_id = ?",
+                    (_json(next_prov), item_id, seller_id),
+                )
 
         for row in donor_rows:
             donor_id = str(row["item_id"])
@@ -3392,12 +3633,20 @@ def start_persisted_reanalysis(item_id: str, seller_id: str, seller_defaults: di
                 "data": data,
                 "mimeType": str(asset["derivative_mime"]) if asset and asset["derivative_mime"] else "image/jpeg",
                 "filename": str(p.get("originalFilename") or "photo.jpg"),
+                "photoId": str(p.get("id") or ""),
+                "position": int(p.get("position") or 0),
+                "isCover": bool(p.get("isCover")),
             })
 
     if not images:
         raise ValueError("No stored photos are currently accessible for this item.")
 
-    job = start_listing_analysis_job(images, seller_id, seller_defaults or {})
+    merged_defaults = dict(seller_defaults) if isinstance(seller_defaults, dict) else {}
+    merged_defaults.setdefault("workspaceItemId", item_id)
+    clues = (item.get("listing") or {}).get("researchClues")
+    if isinstance(clues, dict) and clues and "analysisHints" not in merged_defaults:
+        merged_defaults["analysisHints"] = clues
+    job = start_listing_analysis_job(images, seller_id, merged_defaults)
     now = _now_iso()
     with connect() as db:
         db.execute(

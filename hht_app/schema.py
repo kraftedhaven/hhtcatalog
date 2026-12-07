@@ -76,7 +76,12 @@ CATEGORY_IDS = {
     "men's sweaters/hoodies": "11484",
     "men's sweatshirts/hoodies": "155183",
     "men's casual shoes/boat shoes": "93427",
+    "men's athletic shoes/sneakers": "15709",
+    "women's athletic shoes/sneakers": "95672",
+    "girls' tops & t-shirts": "51581",
+    "baby & toddler tops & t-shirts": "175525",
     "handbags/clutches/crossbodies": "169291",
+    "cooler bags/insulated totes": "169291",
     "backpacks": "169284",
 }
 
@@ -96,7 +101,12 @@ CATEGORY_LABEL_ALIASES = {
     "Men's Casual Shirts / Polos": "57990",
     "Men's Sweatshirts / Hoodies": "155183",
     "Men's Casual Shoes / Boat Shoes": "93427",
+    "Men's Athletic Shoes / Sneakers": "15709",
+    "Women's Athletic Shoes / Sneakers": "95672",
+    "Girls' Tops & T-Shirts": "51581",
+    "Baby & Toddler Tops & T-Shirts": "175525",
     "Handbags / Clutches / Crossbodies": "169291",
+    "Cooler Bags / Insulated Totes": "169291",
     "Backpacks": "169284",
 }
 
@@ -107,7 +117,7 @@ for _category_labels in (CATEGORY_IDS, CATEGORY_LABEL_ALIASES):
 
 ALLOWED_CATEGORY_IDS = set(CATEGORY_IDS.values())
 BAG_CATEGORY_IDS = {"169291", "169284"}
-SHOE_CATEGORY_IDS = {"93427"}
+SHOE_CATEGORY_IDS = {"93427", "15709", "95672"}
 CONDITION_IDS = {"1000", "1500", "3000", "4000", "5000", "6000"}
 NOT_VISIBLE = "Not visible"
 PIC_PLACEHOLDER = "[SELLER TO ADD IMAGE URLS]"
@@ -118,14 +128,43 @@ LUXURY_RE = re.compile(
 )
 
 
+def is_bag_listing(raw: dict[str, Any] | None) -> bool:
+    """Return True when the listing represents a handbag, tote, cooler bag, or backpack."""
+    data = raw or {}
+    category = _normalize_category(data.get("cat"), _text(data.get("type")))
+    item_type = _text(data.get("type"))
+    return category in BAG_CATEGORY_IDS or bool(
+        re.search(r"handbag|crossbody|clutch|backpack|tote|purse|cooler", item_type, re.I)
+    )
+
+
+def is_shoe_listing(raw: dict[str, Any] | None) -> bool:
+    """Return True when the listing represents footwear."""
+    data = raw or {}
+    category = _normalize_category(data.get("cat"), _text(data.get("type")))
+    item_type = _text(data.get("type"))
+    return category in SHOE_CATEGORY_IDS or bool(
+        re.search(r"shoe|sneaker|trainer|trail|boot|loafer|sandal", item_type, re.I)
+    )
+
+
 def normalize_listing(raw: dict[str, Any] | None) -> dict[str, Any]:
     data = raw or {}
     brand = _text(data.get("brand")) or NOT_VISIBLE
     item_type = _text(data.get("type")) or NOT_VISIBLE
-    category = _normalize_category(data.get("cat"), item_type)
-    is_bag_item = category in BAG_CATEGORY_IDS or bool(re.search(r"handbag|crossbody|clutch|backpack|tote|purse", item_type, re.I))
-    is_shoe_item = category in SHOE_CATEGORY_IDS or bool(re.search(r"shoe|sneaker|boot|loafer|sandal", item_type, re.I))
+    category = _normalize_category(
+        data.get("cat"),
+        item_type,
+        size=_text(data.get("size")),
+        dept=_text(data.get("dept")),
+        title=_text(data.get("title")),
+        brand=brand,
+    )
+    is_bag_item = is_bag_listing({"cat": category, "type": item_type})
+    is_shoe_item = is_shoe_listing({"cat": category, "type": item_type})
     notes = _text(data.get("notes"))
+    if notes.casefold() in {"not visible", "unknown", "n/a", "none"}:
+        notes = ""
 
     vintage = _normalize_vintage(data.get("vin"), notes)
     title = _text(data.get("title")) or "Review Needed Item"
@@ -207,13 +246,22 @@ def normalize_listing(raw: dict[str, Any] | None) -> dict[str, Any]:
     return result
 
 
+def _clean_trailing_title_punct(title: str) -> str:
+    cleaned = title.rstrip(" ,;-/:|").strip()
+    return cleaned
+
+
 def fit_title(value: str, brand: str = "") -> str:
+    clean_brand = brand.strip()
+    if clean_brand.casefold() in {"not visible", "unknown", "n/a", "none", "no brand"}:
+        clean_brand = ""
     title = re.sub(r"\s+", " ", _text(value)).strip()
-    if brand and not title.lower().startswith(brand.lower()):
-        title = f"{brand} {title}"
+    if clean_brand and not title.lower().startswith(clean_brand.lower()):
+        title = f"{clean_brand} {title}"
+    title = _clean_trailing_title_punct(title)
     if len(title) <= 80:
         return title
-    brand_prefix = brand.strip()
+    brand_prefix = clean_brand
     if brand_prefix and len(brand_prefix) < 80:
         remaining = 80 - len(brand_prefix) - 1
         tail = title[len(brand_prefix):].strip() if title.lower().startswith(brand_prefix.lower()) else title
@@ -223,14 +271,14 @@ def fit_title(value: str, brand: str = "") -> str:
             if len(candidate) > remaining:
                 break
             words.append(word)
-        return f"{brand_prefix} {' '.join(words)}".strip()[:80].strip()
+        return _clean_trailing_title_punct(f"{brand_prefix} {' '.join(words)}".strip()[:80])
     words = []
     for word in title.split():
         candidate = " ".join(words + [word])
         if len(candidate) > 80:
             break
         words.append(word)
-    return " ".join(words).strip() or title[:80].strip()
+    return _clean_trailing_title_punct(" ".join(words).strip() or title[:80].strip())
 
 
 def listing_to_csv_row(item: dict[str, Any], defaults: dict[str, Any] | None = None) -> list[str]:
@@ -435,9 +483,25 @@ def json_loads(text: str) -> dict[str, Any]:
     return parsed
 
 
-def _normalize_category(value: Any, item_type: str) -> str:
+def _normalize_category(
+    value: Any,
+    item_type: str,
+    *,
+    size: str = "",
+    dept: str = "",
+    title: str = "",
+    brand: str = "",
+) -> str:
     text = _text(value)
+    context_text = " ".join(part for part in (item_type, size, dept, title, brand) if part).lower()
+    is_womens = "women" in f"{dept} {title}".lower()
+    is_athletic_trail_shoe = bool(
+        re.search(r"sneaker|athletic shoe|trail\b|hiking shoe|running shoe|trainer|terrex", context_text)
+        and not re.search(r"\b(?:boat|loafer|oxford|dress|moccasin)\b", context_text)
+    )
     if text in ALLOWED_CATEGORY_IDS:
+        if text == "93427" and is_athletic_trail_shoe:
+            return "95672" if is_womens else "15709"
         return text
     # A seller-selected Taxonomy API leaf category can be outside the original
     # compact quick menu (for example hats, kids, or accessories). Preserve
@@ -445,16 +509,32 @@ def _normalize_category(value: Any, item_type: str) -> str:
     # decide whether the category is suitable.
     if re.fullmatch(r"\d{1,12}", text):
         return text
+    leading_id = re.match(r"^(\d{4,10})(?:\s+|$|[:-])", text)
+    if leading_id:
+        extracted = leading_id.group(1)
+        if extracted == "93427" and is_athletic_trail_shoe:
+            return "95672" if is_womens else "15709"
+        return extracted
     mapped = CATEGORY_LOOKUP.get(_category_lookup_key(text))
     if mapped:
+        if mapped == "93427" and is_athletic_trail_shoe:
+            return "95672" if is_womens else "15709"
         return mapped
     lowered = item_type.lower()
     if "backpack" in lowered:
         return "169284"
-    if re.search(r"handbag|crossbody|clutch|tote|purse", lowered):
+    if re.search(r"handbag|crossbody|clutch|tote|purse|cooler", lowered):
         return "169291"
-    if re.search(r"shoe|sneaker|boot|loafer|sandal", lowered):
+    if is_athletic_trail_shoe:
+        return "95672" if is_womens else "15709"
+    if re.search(r"shoe|boot|loafer|sandal", lowered):
         return "93427"
+    if re.search(r"\b(?:2t|3t|4t|5t|nb|0-3m|3-6m|6-9m|12m|18m|24m|toddler|baby)\b", context_text) and re.search(
+        r"\b(?:shirt|t-?shirt|tee|top|blouse|bodysuit)\b", context_text
+    ):
+        return "175525"
+    if re.search(r"\bgirls?\b", context_text) and re.search(r"\b(?:shirt|t-?shirt|tee|top|blouse)\b", context_text):
+        return "51581"
     return ""
 
 

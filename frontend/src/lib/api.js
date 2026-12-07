@@ -660,7 +660,7 @@ export async function proposeInventoryGroups(batchId) {
 export async function latestInventoryGroupProposal(batchId) {
     const res = await authenticatedFetch(`${baseUrl()}/api/inventory/batches/${encodeURIComponent(batchId)}/group-proposals`);
     const body = await parseResponse(res);
-    return body.proposal || body.result || body;
+    return body.proposal ?? body.result ?? null;
 }
 
 export async function startInventoryReanalysis(itemId, sellerDefaults = {}) {

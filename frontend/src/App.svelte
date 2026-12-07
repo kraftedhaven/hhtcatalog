@@ -16,18 +16,26 @@
         ebayOAuthProbeScopes,
         ebayOAuthStart,
         ebayOAuthStatus,
+        approveInventoryItem,
+        inventoryListBatchItems,
         inventoryPatchItem,
         photoStorageStatus,
         sendDraftFeed,
         startNvidiaAnalysis,
+        updateInventoryItemPhotos,
         uploadListingPhotos,
     } from "$lib/api";
     import {
         applyClientItemRules,
         CATEGORY_OPTIONS,
+        cleanPlaceholderValue,
         EMPTY_ITEM,
         reviewAspectId,
     } from "$lib/ebay";
+    import {
+        buildMobileDescription,
+        formatProvenanceEvidenceSummary,
+    } from "$lib/workspace-helpers";
     import CommerceAgent from "$lib/components/CommerceAgent.svelte";
     import InventoryWorkspace from "$lib/components/InventoryWorkspace.svelte";
     import AuthGate from "$lib/components/AuthGate.svelte";
@@ -59,7 +67,27 @@
     let stagingInput;
     let reviewOriginal = null;
     let reviewRevision = 0;
+    let reviewBatchItems = [];
+    let reviewProvenance = {};
+    let reviewWorkflowStatus = "";
+    let approveLoading = false;
+    let reviewApprovalMessage = "";
     const editableReviewFields = Object.keys(emptyItem).filter((key) => key !== "pic");
+    const blankableReviewAttributeFields = [
+        "brand", "model", "size", "color", "dept", "type", "style", "theme",
+        "mat", "pat", "slv", "nk", "madeIn", "serialNumber", "measurements",
+    ];
+
+    function isReviewFinishedStatus(workflowStatus) {
+        return ["approved", "draft_submitted", "draft_result_available"].includes(String(workflowStatus || ""));
+    }
+
+    function nextPendingReviewCandidate(batchList, currentItemId) {
+        if (!Array.isArray(batchList) || !batchList.length) return null;
+        const idx = batchList.findIndex((entry) => entry.id === currentItemId);
+        const ordered = idx >= 0 ? [...batchList.slice(idx + 1), ...batchList.slice(0, idx)] : batchList;
+        return ordered.find((entry) => entry.id !== currentItemId && !isReviewFinishedStatus(entry.workflowStatus)) || null;
+    }
 
     function reviewChanges(candidate, original) {
         if (!original) return {};
@@ -69,6 +97,10 @@
     }
 
     $: reviewHasEdits = Object.keys(reviewChanges(item, reviewOriginal)).length > 0;
+    $: reviewCurrentIdx = reviewBatchItems.findIndex((entry) => entry.id === item.inventoryItemId);
+    $: nextUnapprovedReviewItem = nextPendingReviewCandidate(reviewBatchItems, item.inventoryItemId);
+    $: reviewApprovedCount = reviewBatchItems.filter((entry) => isReviewFinishedStatus(entry.workflowStatus)).length;
+    $: reviewCurrentApproved = isReviewFinishedStatus(reviewWorkflowStatus);
     let item = load("hht_current_item", emptyItem);
     let queue = load("hht_queue", []);
     let analysisJobs = load("hht_analysis_jobs", []);
@@ -323,18 +355,22 @@
         error = "";
     }
 
-    function openWorkspaceItemInReview(workspaceItem) {
+    async function openWorkspaceItemInReview(workspaceItem, siblingItems = null) {
         if (!workspaceItem) return;
-        const listing = workspaceItem.listing || {};
+        const rawListing = { ...(workspaceItem.listing || {}) };
+        for (const field of blankableReviewAttributeFields) {
+            rawListing[field] = cleanPlaceholderValue(rawListing[field]);
+        }
         const photoUrls = (workspaceItem.photos || [])
             .map((p) => p.previewUrl || p.storageUrl)
             .filter(Boolean);
         item = {
             ...emptyItem,
-            ...listing,
-            cat: String(listing.cat || ""),
-            cid: String(listing.cid || ""),
+            ...rawListing,
+            cat: String(rawListing.cat || ""),
+            cid: String(rawListing.cid || ""),
             pic: photoUrls.join(" "),
+            photos: workspaceItem.photos || [],
             pricingOptions: workspaceItem.pricingOptions,
             inventoryItemId: workspaceItem.id,
             inventoryBatchId: workspaceItem.batchId,
@@ -344,36 +380,211 @@
             })),
         };
         reviewOriginal = structuredClone(item);
+        reviewProvenance = workspaceItem.provenance || {};
+        reviewWorkflowStatus = workspaceItem.workflowStatus || "";
+        reviewApprovalMessage = "";
+        if (Array.isArray(siblingItems)) {
+            reviewBatchItems = siblingItems;
+        } else if (workspaceItem.batchId && !reviewBatchItems.some((entry) => entry.id === workspaceItem.id)) {
+            const batchId = workspaceItem.batchId;
+            reviewBatchItems = [];
+            inventoryListBatchItems(batchId)
+                .then((loaded) => {
+                    if (item.inventoryBatchId === batchId && Array.isArray(loaded)) {
+                        reviewBatchItems = loaded;
+                    }
+                })
+                .catch(() => {});
+        }
         categoryQuery = item.categoryName || "";
         categorySuggestions = [];
         categoryNotice = "";
         void loadCategoryFields(item.cat);
         error = "";
         status = "";
+        reviewRevision += 1;
         tab = "edit";
         window.scrollTo(0, 0);
     }
 
+    function _syncBatchItemFromServer(saved) {
+        if (!saved?.id) return;
+        reviewProvenance = saved.provenance || reviewProvenance;
+        reviewWorkflowStatus = saved.workflowStatus || reviewWorkflowStatus;
+        if (reviewBatchItems.some((entry) => entry.id === saved.id)) {
+            reviewBatchItems = reviewBatchItems.map((entry) => (entry.id === saved.id ? saved : entry));
+        }
+    }
+
     async function saveReviewItemToWorkspace() {
-        if (!item.inventoryItemId) return;
+        if (!item.inventoryItemId) return false;
         loading = true;
+        error = "";
         try {
-            const patch = reviewChanges(item, reviewOriginal);
-            if (!Object.keys(patch).length) return;
+            const basePatch = reviewChanges(item, reviewOriginal);
+            if (!Object.keys(basePatch).length) return true;
+            const patch = { ...basePatch };
+            if (!reviewProvenance?.desc?.sellerConfirmed && !Object.prototype.hasOwnProperty.call(patch, "desc")) {
+                const refreshedDesc = buildMobileDescription(item, seller.location);
+                if (refreshedDesc && refreshedDesc !== item.desc) {
+                    patch.desc = refreshedDesc;
+                    item = { ...item, desc: refreshedDesc };
+                }
+            }
             const submitted = structuredClone(item);
             const saved = await inventoryPatchItem(submitted.inventoryItemId, patch);
-            if (item.inventoryItemId !== submitted.inventoryItemId) return;
+            if (item.inventoryItemId !== submitted.inventoryItemId) return false;
             const newerEdits = reviewChanges(item, submitted);
-            reviewOriginal = { ...submitted, ...saved.listing, pricingOptions: saved.pricingOptions };
+            const photoUrls = (saved.photos || item.photos || []).map((p) => p.previewUrl || p.storageUrl).filter(Boolean);
+            reviewOriginal = {
+                ...submitted,
+                ...(saved.listing || {}),
+                photos: saved.photos || item.photos || [],
+                pic: photoUrls.join(" ") || submitted.pic,
+                pricingOptions: saved.pricingOptions,
+            };
+            for (const field of blankableReviewAttributeFields) {
+                reviewOriginal[field] = cleanPlaceholderValue(reviewOriginal[field]);
+            }
             item = { ...reviewOriginal, ...newerEdits };
             reviewOriginal = structuredClone(reviewOriginal);
+            _syncBatchItemFromServer(saved);
             reviewRevision += 1;
             status = "Listing saved to Inventory Workspace.";
+            return true;
         } catch (err) {
-            error =
-                err?.message || "Failed to update item in workspace database.";
+            error = err?.message || "Failed to update item in workspace database.";
+            return false;
         } finally {
             loading = false;
+        }
+    }
+
+    async function handleChooseReviewCover({ detail: photoId }) {
+        if (!item.inventoryItemId || !photoId) return;
+        const currentIds = (item.photos || []).map((p) => p.id).filter(Boolean);
+        if (!currentIds.includes(photoId)) return;
+        const orderedIds = [photoId, ...currentIds.filter((id) => id !== photoId)];
+        loading = true;
+        error = "";
+        try {
+            const updated = await updateInventoryItemPhotos(item.inventoryItemId, orderedIds, photoId);
+            const nextPhotos = updated.photos || [];
+            const photoUrls = nextPhotos.map((p) => p.previewUrl || p.storageUrl).filter(Boolean);
+            item = {
+                ...item,
+                photos: nextPhotos,
+                pic: photoUrls.join(" "),
+                photoAssets: nextPhotos.map((p) => ({ id: p.photoAssetId, ebayUrl: p.storageUrl || p.previewUrl })),
+            };
+            if (reviewOriginal) {
+                reviewOriginal = { ...reviewOriginal, photos: nextPhotos, pic: item.pic };
+            }
+            _syncBatchItemFromServer(updated);
+            reviewRevision += 1;
+            status = "Cover photo updated.";
+        } catch (err) {
+            error = err?.message || "Failed to update cover photo.";
+        } finally {
+            loading = false;
+        }
+    }
+
+    async function handleApplySuggestion({ detail: { field, value } }) {
+        if (!item.inventoryItemId || !field) return;
+        loading = true;
+        error = "";
+        try {
+            const nextCandidate = { ...item, [field]: value };
+            const patch = { [field]: value, confirmField: field };
+            if (!reviewProvenance?.desc?.sellerConfirmed && field !== "desc") {
+                const nextDesc = buildMobileDescription(nextCandidate, seller.location);
+                if (nextDesc && nextDesc !== nextCandidate.desc) {
+                    patch.desc = nextDesc;
+                    nextCandidate.desc = nextDesc;
+                }
+            }
+            const saved = await inventoryPatchItem(item.inventoryItemId, patch);
+            const nextPhotos = saved.photos || item.photos || [];
+            const photoUrls = nextPhotos.map((p) => p.previewUrl || p.storageUrl).filter(Boolean);
+            reviewOriginal = {
+                ...nextCandidate,
+                ...(saved.listing || {}),
+                photos: nextPhotos,
+                pic: photoUrls.join(" ") || nextCandidate.pic,
+                pricingOptions: saved.pricingOptions,
+            };
+            for (const attr of blankableReviewAttributeFields) {
+                reviewOriginal[attr] = cleanPlaceholderValue(reviewOriginal[attr]);
+            }
+            item = structuredClone(reviewOriginal);
+            _syncBatchItemFromServer(saved);
+            reviewRevision += 1;
+            status = `Applied "${value}" to ${field}.`;
+        } catch (err) {
+            error = err?.message || "Could not apply suggested value.";
+        } finally {
+            loading = false;
+        }
+    }
+
+    function focusFirstReviewError(message) {
+        const text = String(message || "").toLowerCase();
+        const targetId = text.includes("price")
+            ? "review-price"
+            : text.includes("title")
+              ? "review-title"
+              : text.includes("cat")
+                ? "review-category"
+                : text.includes("size")
+                  ? "review-aspect-size"
+                  : text.includes("condition")
+                    ? "review-condition-note"
+                    : "";
+        if (targetId) {
+            document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+    }
+
+    async function approveAndNext() {
+        if (!item.inventoryItemId || approveLoading) return;
+        error = "";
+        reviewApprovalMessage = "";
+        approveLoading = true;
+        try {
+            if (reviewHasEdits) {
+                const savedOk = await saveReviewItemToWorkspace();
+                if (!savedOk) return;
+            }
+            const approved = await approveInventoryItem(item.inventoryItemId);
+            _syncBatchItemFromServer(approved);
+            reviewWorkflowStatus = approved.workflowStatus || "approved";
+            reviewRevision += 1;
+
+            let latestBatch = reviewBatchItems;
+            if (item.inventoryBatchId) {
+                try {
+                    latestBatch = await inventoryListBatchItems(item.inventoryBatchId);
+                    reviewBatchItems = latestBatch;
+                } catch {
+                    // Keep optimistic local batch list
+                }
+            }
+
+            const nextCandidate = nextPendingReviewCandidate(latestBatch, item.inventoryItemId);
+            if (nextCandidate) {
+                await openWorkspaceItemInReview(nextCandidate, latestBatch);
+                status = "Approved! Moved to next item.";
+            } else {
+                const count = latestBatch.length || 1;
+                reviewApprovalMessage = `Approved! All ${count} item(s) in this batch are approved and ready.`;
+                status = reviewApprovalMessage;
+            }
+        } catch (err) {
+            error = err?.message || "Complete required fields before approving.";
+            focusFirstReviewError(error);
+        } finally {
+            approveLoading = false;
         }
     }
 
@@ -1724,27 +1935,7 @@
     }
 
     function description(source = item) {
-        const esc = (value) =>
-            String(value || "")
-                .replace(/&/g, "&amp;")
-                .replace(/</g, "&lt;")
-                .replace(/>/g, "&gt;")
-                .replace(/"/g, "&quot;");
-        const rows = [
-            ["Brand", source.brand],
-            ["Size", source.size],
-            ["Color", source.color],
-            ["Department", source.dept],
-            ["Type", source.type],
-            ["Style", source.style],
-            ["Material", source.mat],
-            ["Pattern", source.pat],
-            ["Condition", source.cnote],
-            ["Made In label", source.madeIn],
-            ["Interior patch / serial", source.serialNumber],
-            ["Measurements", source.measurements],
-        ].filter(([, value]) => value);
-        return `<p><strong>${esc(source.title)}</strong></p><ul>${rows.map(([label, value]) => `<li><strong>${esc(label)}:</strong> ${esc(value)}</li>`).join("")}</ul><p>Ships from ${esc(seller.location)}. 30-day returns accepted.</p>`;
+        return buildMobileDescription(source, seller.location);
     }
 
     function sellerReviewNotes(source) {
@@ -2059,74 +2250,81 @@
 
         {#if tab === "edit"}
             {#if item.inventoryItemId}
-                <ListingDraftPreview {item} revision={reviewRevision} hasEdits={reviewHasEdits} />
-                <div
-                    class="wide notice info"
-                    style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;"
-                >
-                    <div>
-                        <strong
-                            >Workspace Item: {item.inventoryItemId.slice(
-                                0,
-                                8,
-                            )}</strong
-                        >
-                        <p style="margin: 2px 0 0;">
-                            Connected to live database inventory. Changes saved
-                            here update the batch item directly.
-                        </p>
+                <div class="wide review-action-bar top-review-bar">
+                    <div class="review-progress-meta">
+                        <strong>
+                            {reviewCurrentIdx >= 0
+                                ? `Item ${reviewCurrentIdx + 1} of ${reviewBatchItems.length}`
+                                : `Workspace Item ${item.inventoryItemId.slice(0, 8)}`}
+                        </strong>
+                        {#if reviewBatchItems.length}
+                            <span>{reviewApprovedCount}/{reviewBatchItems.length} approved</span>
+                        {/if}
+                        {#if reviewCurrentApproved && !reviewHasEdits}
+                            <span class="pill-approved">Approved</span>
+                        {/if}
                     </div>
-                    <div style="display: flex; gap: 8px;">
+                    {#if reviewApprovalMessage}
+                        <p class="review-done-note">{reviewApprovalMessage}</p>
+                    {/if}
+                    <div class="review-primary-actions">
                         <button
                             type="button"
-                            class="primary"
+                            class="primary approve-next-btn"
+                            disabled={approveLoading || loading || (reviewCurrentApproved && !reviewHasEdits && !nextUnapprovedReviewItem)}
+                            on:click={approveAndNext}
+                        >
+                            {#if approveLoading}
+                                Approving...
+                            {:else if nextUnapprovedReviewItem}
+                                Approve &amp; Next →
+                            {:else if reviewCurrentApproved && !reviewHasEdits}
+                                Approved ✓
+                            {:else}
+                                Approve Draft ✓
+                            {/if}
+                        </button>
+                        <button
+                            type="button"
                             disabled={loading || !reviewHasEdits}
                             on:click={saveReviewItemToWorkspace}
-                            >{loading
-                                ? "Saving..."
-                                : "Save to Workspace"}</button
-                        >
+                        >{loading ? "Saving..." : "Save changes"}</button>
                         <button
                             type="button"
                             on:click={() => (tab = "workspace")}
-                            >← Back to Workspace</button
-                        >
+                        >← Back to Workspace</button>
                     </div>
                 </div>
+                <ListingDraftPreview
+                    {item}
+                    revision={reviewRevision}
+                    hasEdits={reviewHasEdits}
+                    provenance={reviewProvenance}
+                    on:chooseCover={handleChooseReviewCover}
+                    on:applySuggestion={handleApplySuggestion}
+                />
+            {:else}
+                <div class="wide notice warn">
+                    <strong>Needs review ({itemReviewFindings.length})</strong>
+                    {#if item.auditStatus === "running"}<p>
+                            NVIDIA is checking for missed fields, label text, and
+                            visible flaws in the background.
+                        </p>{/if}
+                    {#if itemReviewFindings.length}
+                        {#each itemReviewFindings as finding}<p>{finding}</p>{/each}
+                    {:else}
+                        <p>
+                            No deterministic issues found. Confirm the values
+                            against the photos before adding this item to the queue.
+                        </p>
+                    {/if}
+                    {#if item.provenance}
+                        <p class="help">
+                            Field evidence: {formatProvenanceEvidenceSummary(item.provenance)}
+                        </p>
+                    {/if}
+                </div>
             {/if}
-            <div class="wide notice warn">
-                <strong>Needs review ({itemReviewFindings.length})</strong>
-                {#if item.auditStatus === "running"}<p>
-                        NVIDIA is checking for missed fields, label text, and
-                        visible flaws in the background.
-                    </p>{/if}
-                {#if itemReviewFindings.length}
-                    {#each itemReviewFindings as finding}<p>{finding}</p>{/each}
-                {:else}
-                    <p>
-                        No deterministic issues found. Confirm the values
-                        against the photos before adding this item to the queue.
-                    </p>
-                {/if}
-                {#if item.provenance}
-                    <p class="help">
-                        Field evidence: {Object.entries(item.provenance)
-                            .filter(([field]) =>
-                                [
-                                    "brand",
-                                    "model",
-                                    "size",
-                                    "color",
-                                    "type",
-                                    "mat",
-                                    "madeIn",
-                                ].includes(field),
-                            )
-                            .map(([field, source]) => `${field}: ${source}`)
-                            .join(" · ")}
-                    </p>
-                {/if}
-            </div>
             {#if reviewNotes.length}
                 <div class="notice warn">
                     <strong>Seller review required</strong>
@@ -2439,14 +2637,30 @@
                         rows="4"
                     ></textarea></label
                 >
-                <div class="actions wide">
+                <div class="actions wide review-bottom-actions">
                     <button
                         type="button"
                         on:click={() => (item.desc = description(item))}
                         >Generate description</button
                     >
                     {#if item.inventoryItemId}
-                        <button class="primary" type="button" disabled={loading || !reviewHasEdits} on:click={saveReviewItemToWorkspace}>Save listing</button>
+                        <button
+                            class="primary approve-next-btn"
+                            type="button"
+                            disabled={approveLoading || loading || (reviewCurrentApproved && !reviewHasEdits && !nextUnapprovedReviewItem)}
+                            on:click={approveAndNext}
+                        >
+                            {#if approveLoading}
+                                Approving...
+                            {:else if nextUnapprovedReviewItem}
+                                Approve &amp; Next →
+                            {:else if reviewCurrentApproved && !reviewHasEdits}
+                                Approved ✓
+                            {:else}
+                                Approve Draft ✓
+                            {/if}
+                        </button>
+                        <button type="button" disabled={loading || !reviewHasEdits} on:click={saveReviewItemToWorkspace}>{loading ? "Saving..." : "Save changes"}</button>
                         <button type="button" on:click={() => (tab = "workspace")}>Back to Workspace</button>
                     {:else}
                         <button class="primary" type="button" on:click={addToQueue}>Add reviewed item to queue</button>
@@ -2795,9 +3009,54 @@
 </AuthGate>
 
 <style>
+    .review-action-bar {
+        display: grid;
+        gap: 8px;
+        margin-bottom: 12px;
+        padding: 12px;
+        border: 1px solid #bfdbfe;
+        border-radius: 8px;
+        background: #eff6ff;
+        color: #1e3a8a;
+    }
+    .review-progress-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        font-size: 13px;
+    }
+    .pill-approved {
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #dcfce7;
+        color: #166534;
+        font-weight: 700;
+        font-size: 12px;
+    }
+    .review-done-note {
+        margin: 0;
+        font-weight: 700;
+        color: #166534;
+        font-size: 13px;
+    }
+    .review-primary-actions,
+    .review-bottom-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+    .approve-next-btn {
+        background: #0f766e;
+        border-color: #0f766e;
+    }
+
     @media (max-width: 640px) {
-        .shell .form input:not([type="checkbox"]), .shell .form textarea, .shell .form select { font-size: 16px; }
-        .shell .form button { min-height: 44px; }
+        .shell .form input:not([type="checkbox"]), .shell .form textarea, .shell .form select { font-size: 16px; max-width: 100%; }
+        .shell .form button,
+        .review-primary-actions button { min-height: 44px; }
+        .review-primary-actions { flex-direction: column; align-items: stretch; }
+        .review-primary-actions button { width: 100%; }
     }
 
 </style>

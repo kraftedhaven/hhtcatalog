@@ -1084,7 +1084,7 @@
     async function openReview(item) {
         await flushPendingPatches();
         if (autosaveStatus === "error") return;
-        onOpenFullReview(items.find((entry) => entry.id === item.id) || item);
+        onOpenFullReview(items.find((entry) => entry.id === item.id) || item, items);
     }
 
     async function reprocessBatch() {

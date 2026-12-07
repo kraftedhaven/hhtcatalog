@@ -4,18 +4,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
+    buildMobileDescription,
     combinePatchMaps,
     findFirstMissingFieldTarget,
+    formatPhotoSourceLabel,
     formatProvenanceClassification,
     getMarketPricingEvidence,
     getPriceTiers,
     getTitleCandidateEntries,
+    getUncertainFieldAlerts,
     INSUFFICIENT_MARKET_MESSAGE,
     mergePolledItemsWithPending,
 } from './workspace-helpers.js';
 
 const root = path.resolve(process.cwd(), 'src');
 const component = fs.readFileSync(path.join(root, 'lib/components/InventoryWorkspace.svelte'), 'utf8');
+const previewComponent = fs.readFileSync(path.join(root, 'lib/components/ListingDraftPreview.svelte'), 'utf8');
+const appComponent = fs.readFileSync(path.join(root, 'App.svelte'), 'utf8');
 const api = fs.readFileSync(path.join(root, 'lib/api.js'), 'utf8');
 
 test('persisted inventory workspace exposes the required durable workflow controls and mobile responsive layout', () => {
@@ -189,4 +194,80 @@ test('inventory API contract includes seller-scoped persistence operations', () 
         assert.ok(api.includes(marker), `missing API marker: ${marker}`);
     }
 });
+
+test('mobile review helpers format photo labels, 1-tap uncertain suggestions, and structured condition HTML', () => {
+    const label = formatPhotoSourceLabel(
+        { sourcePhotoIndex: 1, sourceType: 'tag_text', sourcePhotoFilename: 'IMG_4001.jpg' },
+        [{ id: 'p1', originalFilename: 'IMG_4001.jpg' }],
+    );
+    assert.equal(label, 'Tag · Photo #1 (IMG_4001.jpg)');
+
+    const alerts = getUncertainFieldAlerts({
+        id: 'item-1',
+        photos: [{ id: 'p1', originalFilename: 'IMG_4001.jpg' }],
+        listing: {
+            mat: '',
+            uncertainFields: [
+                {
+                    field: 'mat',
+                    value: '',
+                    suggestedValue: 'Synthetic Mesh',
+                    sourcePhotoIndex: 1,
+                    reason: 'Confirm upper material.',
+                },
+            ],
+        },
+        provenance: {},
+    });
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].suggestedValue, 'Synthetic Mesh');
+    assert.equal(alerts[0].targetId, 'review-aspect-material');
+
+    const desc = buildMobileDescription({
+        title: 'Adidas Terrex Trail Running Shoes US 14',
+        cid: '3000',
+        brand: 'Adidas',
+        size: 'US 14',
+        conditionIssues: [
+            { severity: 'minor', location: 'Toe cap', issue: 'Light dirt scuffs on outsole.' },
+        ],
+    });
+    assert.ok(desc.includes('Pre-owned'));
+    assert.ok(desc.includes('Light dirt scuffs on outsole.'));
+    assert.ok(desc.includes('US 14'));
+    const filteredAlerts = getUncertainFieldAlerts({
+        id: 'item-bag',
+        listing: {
+            cat: '169291',
+            type: 'Tote Bag',
+            size: 'N/A - bag',
+            cid: '',
+            uncertainFields: [
+                { field: 'size', reason: 'No size shown' },
+                { field: 'demand', reason: 'Insufficient market evidence' },
+                { field: 'marketEvidence', reason: 'No market comps' },
+                { field: 'cid', suggestedValue: '1000', reason: 'Confirm condition' },
+            ],
+        },
+        provenance: {
+            demand: { source: 'fallback_estimate', confidence: 'low' },
+            marketEvidence: { source: 'fallback_estimate', confidence: 'low' },
+        },
+    });
+    assert.equal(filteredAlerts.length, 1);
+    assert.equal(filteredAlerts[0].field, 'cid');
+    assert.equal(filteredAlerts[0].suggestedValue, '1000');
+    assert.equal(filteredAlerts[0].suggestedLabel, '1000 · New with tags');
+});
+
+test('mobile review and draft preview components expose cover selection, 1-tap callouts, eBay gaps, and Approve & Next', () => {
+    for (const marker of ['Make cover', 'Listing at a glance', 'Needs your call', 'Needs real eBay data', 'Seller Hub draft preview']) {
+        assert.ok(previewComponent.includes(marker), `missing preview marker: ${marker}`);
+    }
+    assert.ok(appComponent.includes('Approve &amp; Next'));
+    assert.ok(appComponent.includes('chooseCover'));
+    assert.ok(appComponent.includes('applySuggestion'));
+    assert.ok(!appComponent.includes('`${field}: ${source}`'), 'legacy [object Object] provenance interpolation must be removed');
+});
+
 

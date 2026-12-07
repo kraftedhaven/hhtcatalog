@@ -32,9 +32,29 @@ __all__ = [
 _DEFAULT_NON_EVIDENCE_SEASONS = {"", "all seasons", "not visible", "n/a", "unknown"}
 
 
+_QUERY_SKIP_VALUES = {
+    "",
+    "not visible",
+    "unknown",
+    "n/a",
+    "none",
+    "n/a - bag",
+    "n/a - footwear",
+    "no brand",
+}
+
+
 def _sold_query(item: dict[str, Any]) -> str:
-    parts = [str(item.get(key) or "").strip() for key in ("brand", "model", "type", "style", "size")]
-    return " ".join(part for part in parts if part)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for key in ("brand", "model", "type", "style", "size"):
+        text = str(item.get(key) or "").strip()
+        lowered = text.casefold()
+        if not text or lowered in _QUERY_SKIP_VALUES or lowered in seen:
+            continue
+        cleaned.append(text)
+        seen.add(lowered)
+    return " ".join(cleaned)
 
 
 def _fetch_remote_sold_records(item: dict[str, Any], query: str, configured: str) -> tuple[list[Any] | None, str]:

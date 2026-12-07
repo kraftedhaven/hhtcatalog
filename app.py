@@ -18,7 +18,7 @@ from hht_app.providers import ProviderError, UploadedImage, analyze_images, conf
 from hht_app.schema import HEADERS, export_ebay_csv, export_ebay_draft_csv, normalize_listing
 from hht_app.seller_hub_draft_template import DraftExportValidationError, export_seller_hub_draft_csv
 from hht_app.photo_quality import assess_image
-from hht_app.photo_storage import PhotoStorageError, storage_status, store_photo
+from hht_app.photo_storage import PhotoStorageError, get_local_dev_photo_path, local_dev_storage_enabled, storage_status, store_photo
 from hht_app.sentry import init_sentry
 from hht_app.neon_auth import auth_url, authenticate_request
 
@@ -96,6 +96,8 @@ def _requires_seller_auth() -> bool:
     # Publishing is intentionally not implemented; its permanent 404 leaks no
     # seller data and cannot reach an eBay mutation function.
     if path.startswith("/api/ebay/offers/") and path.endswith("/publish"):
+        return False
+    if path.startswith("/api/dev-photos/") and local_dev_storage_enabled():
         return False
     if path in _SELLER_AUTH_EXACT_PATHS or path.startswith(_SELLER_AUTH_PREFIXES):
         return True
@@ -452,6 +454,14 @@ def photo_quality():
 @app.route("/api/photos/storage", methods=["GET"])
 def photo_storage_info():
     return jsonify({"result": storage_status()})
+
+
+@app.route("/api/dev-photos/<asset_id>/<filename>", methods=["GET"])
+def dev_photo_asset(asset_id, filename):
+    path = get_local_dev_photo_path(asset_id, filename)
+    if not path:
+        return jsonify({"error": "Not found."}), 404
+    return send_from_directory(str(path.parent), path.name)
 
 
 @app.route("/api/photos", methods=["POST"])
@@ -1222,8 +1232,6 @@ def inventory_batch_group_proposals(batch_id):
     try:
         if request.method == "GET":
             proposal = inventory_workspace.latest_group_proposal(batch_id, str(seller_id))
-            if not proposal:
-                return jsonify({"error": "No grouping proposal found."}), 404
             return jsonify({"result": proposal, "proposal": proposal})
         proposal = inventory_workspace.propose_photo_groups(batch_id, str(seller_id))
         return jsonify({"result": proposal, "proposal": proposal}), 201

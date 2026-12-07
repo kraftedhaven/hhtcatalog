@@ -1047,14 +1047,40 @@ button.primary {
 
     .panel {
         padding: 12px;
+        width: 100%;
+        max-width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+    }
+
+    .panel > *,
+    .form > *,
+    .form-grid > *,
+    .category-panel,
+    .category-panel > *,
+    .dynamic-aspects,
+    .dynamic-aspects > *,
+    .field {
+        min-width: 0;
+        max-width: 100%;
+        box-sizing: border-box;
+    }
+
+    .field input,
+    .field select,
+    .field textarea {
+        width: 100%;
+        max-width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
     }
 
     .form {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .form-grid {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .category-head {
@@ -1064,26 +1090,39 @@ button.primary {
     .category-head>span {
         display: inline-block;
         margin-top: 8px;
+        max-width: 100%;
+        white-space: normal;
+        overflow-wrap: anywhere;
     }
 
     .category-search {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .category-manual {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .stats {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .listing-readiness {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .actions {
+        width: 100%;
+        max-width: 100%;
+    }
+
+    .actions button {
+        max-width: 100%;
+        white-space: normal;
     }
 
     .attention-summary {
-        grid-template-columns: 1fr 1fr;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     }
 
     .history-row {
@@ -1093,6 +1132,6 @@ button.primary {
     .filter-grid,
     .advisory-grid,
     .pilot-summary-grid {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 }

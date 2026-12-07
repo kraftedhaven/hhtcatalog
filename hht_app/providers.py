@@ -2,7 +2,9 @@ import base64
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import math
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -14,7 +16,17 @@ import requests
 from PIL import Image, UnidentifiedImageError
 
 from .ebay_pricing import enrich_with_ebay_active_pricing
-from .evidence import normalize_evidence
+from .evidence import has_confirmed_value, normalize_evidence
+from .garment_photo_analysis import (
+    build_grouped_garment_prompt,
+    build_photo_manifest,
+    build_tag_condition_focus_prompt,
+    merge_focus_pass_into_listing,
+    normalize_grouped_photo_analysis,
+    prepare_focus_image_data_url,
+    select_photos_for_focus_pass,
+    select_photos_for_primary_pass,
+)
 from .schema import normalize_listing, parse_model_json
 from .title_optimizer import optimize_title
 
@@ -78,9 +90,11 @@ Use only these category IDs when confident: women's tops 15724; dresses 63861;
 women's jeans/pants 63867; women's sweaters/cardigans 11484; jackets/coats 57988;
 skirts 63866; activewear pants/leggings 185100; men's T-shirts 15687; men's jeans
 11483; men's casual shirts/polos 57990; men's sweaters/hoodies 11484; men's
-sweatshirts/hoodies 155183; men's casual shoes 93427; handbags 169291; backpacks
-169284. Bags need sleeve length, neckline, size, and size type as N/A - bag. Shoes
-need sleeve length and neckline as N/A - footwear. Never claim luxury authentication."""
+sweatshirts/hoodies 155183; men's casual/boat/loafers 93427; men's athletic, trail running, and hiking shoes/sneakers
+15709; women's athletic shoes 95672; girls' tops 51581; baby/toddler tops (2T-5T) 175525;
+handbags/totes/cooler bags 169291; backpacks 169284. Bags need sleeve length,
+neckline, size, and size type as N/A - bag. Shoes need sleeve length and neckline as
+N/A - footwear. Never claim luxury authentication."""
 
 ZAI_PROMPT = """Inspect the resale item photos and return one JSON object only.
 Keys: title, price, cid, cnote, cat, brand, model, size, color, dept, type, style, theme, mat,
@@ -128,6 +142,9 @@ class UploadedImage:
     data: bytes
     mime_type: str
     filename: str = "image.jpg"
+    photo_id: str = ""
+    position: int = 0
+    is_cover: bool = False
 
     @property
     def data_url(self) -> str:
@@ -175,9 +192,10 @@ def analyze_images(images: list[UploadedImage], context: dict[str, Any] | None =
     caller = plan["caller"]
     retry_after_from_cooldown = _cooldown_remaining_seconds(selected)
     if retry_after_from_cooldown > 0:
-        raise _rate_limited_error(plan, selected, retry_after_from_cooldown, failures)
-
-    if _remaining_seconds(context) < 5:
+        failures.append(_failure(selected, _model_for_provider(selected), 429, "rate_limit", True))
+        if not _has_remaining_alternate(plan, context):
+            raise _rate_limited_error(plan, selected, retry_after_from_cooldown, failures)
+    elif _remaining_seconds(context) < 5:
         failures.append(_failure(selected, _model_for_provider(selected), 504, "timeout", False))
     else:
         try:
@@ -193,7 +211,13 @@ def analyze_images(images: list[UploadedImage], context: dict[str, Any] | None =
                     category="malformed_json",
                     retryable=False,
                 ) from exc
-            normalized = normalize_listing(parsed)
+            grouped = normalize_grouped_photo_analysis(
+                parsed,
+                compact_images,
+                analyzed_indices=context.get("analyzed_photo_indices"),
+            )
+            merged_raw = _merge_grouped_raw_fields(parsed, grouped)
+            normalized = normalize_listing(merged_raw)
             result = normalized if context.get("skip_active_pricing") else enrich_with_ebay_active_pricing(
                 normalized, timeout=min(5.0, _request_timeout(context))
             )
@@ -206,11 +230,7 @@ def analyze_images(images: list[UploadedImage], context: dict[str, Any] | None =
                 result["titleOptimized"] = False
             result["titleCandidates"] = title_plan.get("candidates", {})
             result["titleSeoMetadata"] = title_plan.get("seoMetadata", {})
-            result["attributeEvidence"] = normalize_evidence(
-                parsed,
-                source=f"vision:{selected}",
-                default_evidence="Extracted from submitted listing images; seller confirmation required.",
-            )
+            _attach_grouped_analysis_metadata(result, merged_raw, grouped, selected)
             hints = _analysis_hints(context)
             if hints:
                 result["analysisHints"] = hints
@@ -264,6 +284,62 @@ def analyze_images(images: list[UploadedImage], context: dict[str, Any] | None =
     raise ProviderError("Configured vision provider failed. No demo listing was generated.", 502, failures)
 
 
+def _merge_grouped_raw_fields(parsed: dict[str, Any], grouped: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(parsed)
+    for key in ("brand", "title", "cid", "cat", "dept", "color", "type", "style", "size", "mat", "madeIn", "serialNumber", "cnote"):
+        gval = grouped.get(key)
+        if gval in (None, ""):
+            continue
+        if key in {"brand", "title", "cid", "cnote", "mat", "color", "type", "style", "serialNumber", "dept", "cat", "size", "madeIn"} or not has_confirmed_value(merged.get(key)):
+            merged[key] = gval
+    if "cnote" in grouped and not grouped.get("cnote"):
+        merged["cnote"] = ""
+    raw_notes = str(merged.get("notes") or "").strip()
+    if raw_notes.casefold() in {"not visible", "unknown", "n/a", "none"}:
+        merged["notes"] = ""
+    if isinstance(grouped.get("itemSpecifics"), dict) and grouped["itemSpecifics"]:
+        existing_specs = merged.get("itemSpecifics") if isinstance(merged.get("itemSpecifics"), dict) else {}
+        merged["itemSpecifics"] = {**existing_specs, **grouped["itemSpecifics"]}
+    return merged
+
+
+def _attach_grouped_analysis_metadata(
+    result: dict[str, Any],
+    merged_raw: dict[str, Any],
+    grouped: dict[str, Any],
+    selected: str,
+) -> None:
+    for key, default_val in (
+        ("tagReadings", []),
+        ("conditionIssues", []),
+        ("photoRoles", []),
+        ("fieldEvidence", {}),
+        ("uncertainFields", []),
+        ("needsReview", []),
+        ("photoAnalysisSummary", {}),
+    ):
+        result[key] = grouped.get(key) or default_val
+    for scalar_key in ("suggestedCoverPhotoIndex", "suggestedCoverPhotoId", "suggestedCoverReason"):
+        if grouped.get(scalar_key) not in (None, ""):
+            result[scalar_key] = grouped[scalar_key]
+    if grouped.get("labelOcr"):
+        result["labelOcr"] = grouped["labelOcr"]
+    if grouped.get("cnote") and (
+        not str(result.get("cnote") or "").strip()
+        or str(result.get("cnote") or "").startswith("Needs seller review.")
+    ):
+        result["cnote"] = grouped["cnote"]
+    if isinstance(grouped.get("itemSpecifics"), dict) and grouped["itemSpecifics"]:
+        existing_specs = result.get("itemSpecifics") if isinstance(result.get("itemSpecifics"), dict) else {}
+        result["itemSpecifics"] = {**grouped["itemSpecifics"], **existing_specs}
+    result["attributeEvidence"] = normalize_evidence(
+        merged_raw,
+        source=f"vision:{selected}",
+        default_evidence="Extracted from submitted listing images; seller confirmation required.",
+        field_evidence=grouped.get("fieldEvidence"),
+    )
+
+
 def vision_result_cache_key(images: list[UploadedImage], context: dict[str, Any]) -> str:
     digest = hashlib.sha256()
     for image in images:
@@ -273,7 +349,11 @@ def vision_result_cache_key(images: list[UploadedImage], context: dict[str, Any]
         "model": _groq_model(),
         "hints": _analysis_hints(context),
         "seller": context.get("seller_defaults") or {},
-        "promptVersion": 1,
+        "photos": [
+            (image.photo_id, image.filename, image.position, image.is_cover)
+            for image in images
+        ],
+        "promptVersion": 2,
     }
     digest.update(json.dumps(cache_context, sort_keys=True, default=str).encode("utf-8"))
     return digest.hexdigest()
@@ -312,11 +392,19 @@ def audit_listing_with_nvidia(
     images: list[UploadedImage], listing: dict[str, Any] | None = None, timeout_seconds: int = 8
 ) -> dict[str, Any]:
     started_at = time.monotonic()
+    selected_images, selected_manifest = select_photos_for_primary_pass(images, 2)
+    manifest_text = "\n".join(
+        f"- Photo #{m['photoIndex']}: {m['filename']} ({m['roleHint']})"
+        for m in selected_manifest
+    )
     prompt = (
         "Independently inspect the photos for additional listing evidence that a first-pass item listing may miss. "
+        f"Supplied photos:\n{manifest_text}\n"
         "Return JSON only with exactly: "
-        "observations (array of {field, value, evidence}), visibleFlaws (array of strings), "
-        "tagText (array of strings). Include only fields that are clearly visible and useful, "
+        "observations (array of {field, value, photoIndex, sourceType, confidence, uncertain, evidence}), "
+        "visibleFlaws (array of strings or {issue, severity, location, photoIndex, evidence}), "
+        "tagText (array of strings or {photoIndex, tagType, rawText, readability, confidence, uncertain}). "
+        "Cite the exact 1-based photoIndex above. Include only fields that are clearly visible and useful, "
         "readable tag/label wording, and visible wear or damage. Do not infer hidden facts, "
         "write a replacement listing, or repeat observations without specific image evidence. "
         + (f" Compare against this first-pass listing: {json.dumps(listing, ensure_ascii=True, default=str)[:5000]}" if listing else "")
@@ -328,30 +416,110 @@ def audit_listing_with_nvidia(
         "deadline": deadline,
         "audit_prompt": prompt,
         "nvidia_audit_only": True,
+        "photo_manifest": selected_manifest,
     }
-    parsed = parse_model_json(_nvidia(images[:2], context))
+    parsed = parse_model_json(_nvidia(selected_images, context))
     return {
         "providerSeconds": round(time.monotonic() - started_at, 3),
-        "observations": _audit_entries(parsed.get("observations"), ("field", "value", "evidence")),
+        "observations": _audit_entries(parsed.get("observations"), ("field", "value", "evidence", "photoIndex", "sourceType", "confidence", "uncertain")),
         "visibleFlaws": _audit_strings(parsed.get("visibleFlaws")),
         "tagText": _audit_strings(parsed.get("tagText")),
+        "rawVisibleFlaws": parsed.get("visibleFlaws") if isinstance(parsed.get("visibleFlaws"), list) else [],
+        "rawTagText": parsed.get("tagText") if isinstance(parsed.get("tagText"), list) else [],
     }
 
 
-def _audit_entries(value: Any, keys: tuple[str, ...]) -> list[dict[str, str]]:
+def run_tag_and_condition_focus_pass(
+    images: list[UploadedImage],
+    first_pass_listing: dict[str, Any],
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Run a second hosted-vision pass on skipped, tag, or detail photos when warranted."""
+    if not images or not isinstance(first_pass_listing, dict):
+        return None
+    ctx = dict(context or {})
+    if _remaining_seconds(ctx) < 6:
+        return None
+    summary = first_pass_listing.get("photoAnalysisSummary") if isinstance(first_pass_listing.get("photoAnalysisSummary"), dict) else {}
+    already = {int(i) for i in (summary.get("analyzedPhotoIndices") or []) if str(i).isdigit()}
+    focus_images, focus_manifest = select_photos_for_focus_pass(
+        images, first_pass_listing, max_images=3, already_indices=already
+    )
+    if not focus_images:
+        return None
+
+    try:
+        plan = _provider_plan(ctx)
+    except ProviderError:
+        return None
+    if not plan:
+        return None
+
+    focus_ctx = {
+        **ctx,
+        "photo_manifest": focus_manifest,
+        "custom_prompt": build_tag_condition_focus_prompt(focus_manifest, first_pass_listing),
+        "use_focus_image_prep": True,
+        "skip_primary_photo_reselect": True,
+    }
+    try:
+        raw = plan["caller"](focus_images, focus_ctx)
+        parsed = parse_model_json(raw)
+    except Exception:
+        return None
+
+    merged = merge_focus_pass_into_listing(
+        dict(first_pass_listing),
+        parsed,
+        images,
+        pass_name=f"tag_condition_focus:{plan['selected']}",
+        focus_indices=[m["photoIndex"] for m in focus_manifest],
+    )
+    merged["attributeEvidence"] = normalize_evidence(
+        merged,
+        source=f"vision:{plan['selected']}",
+        default_evidence="Observed in focused tag & condition photo pass; verify before approval.",
+        field_evidence=merged.get("fieldEvidence"),
+    )
+    return merged
+
+
+def _audit_entries(value: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
-    return [
-        {key: str(entry.get(key) or "")[:300] for key in keys}
-        for entry in value[:30]
-        if isinstance(entry, dict) and str(entry.get("field") or "").strip()
-    ]
+    entries: list[dict[str, Any]] = []
+    for entry in value[:30]:
+        if not isinstance(entry, dict) or not str(entry.get("field") or "").strip():
+            continue
+        item: dict[str, Any] = {}
+        for key in keys:
+            raw_val = entry.get(key)
+            if raw_val in (None, ""):
+                continue
+            if isinstance(raw_val, (bool, int)):
+                item[key] = raw_val
+            else:
+                item[key] = str(raw_val)[:300]
+        for base_k in ("field", "value", "evidence"):
+            item.setdefault(base_k, "")
+        entries.append(item)
+    return entries
 
 
 def _audit_strings(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
-    return list(dict.fromkeys(str(entry).strip()[:300] for entry in value if str(entry).strip()))[:30]
+    out: list[str] = []
+    for entry in value:
+        if isinstance(entry, dict):
+            text = str(entry.get("rawText") or entry.get("issue") or entry.get("evidence") or "").strip()[:300]
+        else:
+            text = str(entry).strip()[:300]
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= 30:
+            break
+    return out
 
 
 def _has_remaining_alternate(plan: dict[str, Any], context: dict[str, Any]) -> bool:
@@ -451,6 +619,34 @@ def _provider_plan(context: dict[str, Any] | None = None):
     }
 
 
+def _select_provider_photos(
+    images: list[UploadedImage], max_images: int, context: dict[str, Any]
+) -> list[UploadedImage]:
+    if context.get("skip_primary_photo_reselect"):
+        selected = images[:max_images]
+        manifest = context.get("photo_manifest") or build_photo_manifest(selected)
+    else:
+        selected, manifest = select_photos_for_primary_pass(images, max_images)
+        context["photo_manifest"] = manifest
+    context["analyzed_photo_indices"] = [int(entry["photoIndex"]) for entry in manifest]
+    return selected
+
+
+def _encode_provider_image(
+    image: UploadedImage,
+    context: dict[str, Any],
+    *,
+    max_edge: int = ZAI_IMAGE_MAX_EDGE,
+    quality: int = ZAI_IMAGE_QUALITY,
+    allow_raw: bool = False,
+) -> str:
+    if context.get("use_focus_image_prep"):
+        return prepare_focus_image_data_url(image, max_edge=1280, quality=85)
+    if allow_raw:
+        return image.data_url
+    return _compressed_data_url(image, max_edge, quality)
+
+
 def _zai(images: list[UploadedImage], context: dict[str, Any]) -> str:
     model = _zai_model()
     if not _looks_like_vision_model(model):
@@ -462,7 +658,7 @@ def _zai(images: list[UploadedImage], context: dict[str, Any]) -> str:
             category="non_vision_model",
             retryable=False,
         )
-    images = images[:MAX_ZAI_IMAGES]
+    images = _select_provider_photos(images, MAX_ZAI_IMAGES, context)
     acquired = ZAI_REQUEST_LOCK.acquire(timeout=_zai_lock_timeout(context))
     if not acquired:
         raise ProviderError(
@@ -487,7 +683,7 @@ def _zai(images: list[UploadedImage], context: dict[str, Any]) -> str:
 
 
 def _zai_once(images: list[UploadedImage], context: dict[str, Any], model: str, max_edge: int, quality: int) -> str:
-    content = [{"type": "image_url", "image_url": {"url": _compressed_data_url(image, max_edge, quality)}} for image in images]
+    content = [{"type": "image_url", "image_url": {"url": _encode_provider_image(image, context, max_edge=max_edge, quality=quality)}} for image in images]
     content.append({"type": "text", "text": _zai_prompt(context)})
     payload = {
         "model": model,
@@ -507,8 +703,9 @@ def _openrouter(images: list[UploadedImage], context: dict[str, Any]) -> str:
     model = configured_model or "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
     if model == "openrouter/free":
         model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+    selected_images = _select_provider_photos(images, MAX_PROVIDER_IMAGES, context)
     content = [{"type": "text", "text": _prompt(context)}]
-    content.extend({"type": "image_url", "image_url": {"url": image.data_url}} for image in images)
+    content.extend({"type": "image_url", "image_url": {"url": _encode_provider_image(image, context, allow_raw=True)}} for image in selected_images)
     response = requests.post(
         "https://openrouter.ai/api/v1/chat/completions",
         headers={
@@ -531,8 +728,9 @@ def _openrouter(images: list[UploadedImage], context: dict[str, Any]) -> str:
 
 def _groq(images: list[UploadedImage], context: dict[str, Any]) -> str:
     model = _groq_model()
+    selected_images = _select_provider_photos(images, MAX_GROQ_IMAGES, context)
     content = [{"type": "text", "text": _groq_prompt(context)}]
-    content.extend({"type": "image_url", "image_url": {"url": _compressed_data_url(image)}} for image in images[:MAX_GROQ_IMAGES])
+    content.extend({"type": "image_url", "image_url": {"url": _encode_provider_image(image, context)}} for image in selected_images)
     try:
         return _groq_once(model, content, context)
     except ProviderError as exc:
@@ -544,12 +742,15 @@ def _groq(images: list[UploadedImage], context: dict[str, Any]) -> str:
 
 
 def _groq_once(model: str, content: list[dict[str, Any]], context: dict[str, Any]) -> str:
-    payload = {
+    is_worker = bool(context.get("background_worker"))
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": content}],
         "temperature": 0.1,
-        "max_completion_tokens": 900,
+        "max_completion_tokens": 2048 if is_worker else 900,
     }
+    if is_worker:
+        payload["response_format"] = {"type": "json_object"}
     _reject_oversized_payload("groq", model, content, MAX_GROQ_REQUEST_BYTES)
     return _post_openai_compatible("groq", model, "https://api.groq.com/openai/v1/chat/completions", os.environ["GROQ_API_KEY"], payload, context)
 
@@ -562,8 +763,11 @@ def _nvidia(images: list[UploadedImage], context: dict[str, Any]) -> str:
     base_url = (os.environ.get("NVIDIA_NIM_BASE_URL") or "https://integrate.api.nvidia.com/v1").rstrip("/")
     if not model:
         raise ProviderError("NVIDIA category model is not configured.", 503, provider="nvidia", category="configuration")
+    selected_images = _select_provider_photos(images, 2, context)
+    max_edge = 896 if context.get("background_worker") or context.get("nvidia_audit_only") else 640
+    quality = 78 if context.get("background_worker") or context.get("nvidia_audit_only") else 70
     content = [{"type": "text", "text": str(context.get("audit_prompt") or _prompt(context))}]
-    content.extend({"type": "image_url", "image_url": {"url": _compressed_data_url(image, max_edge=640, quality=70)}} for image in images[:2])
+    content.extend({"type": "image_url", "image_url": {"url": _encode_provider_image(image, context, max_edge=max_edge, quality=quality)}} for image in selected_images)
     last_error: ProviderError | None = None
     for index, model in enumerate(models):
         payload = _nvidia_payload(model, content)
@@ -575,7 +779,7 @@ def _nvidia(images: list[UploadedImage], context: dict[str, Any]) -> str:
             last_error = exc
             if index + 1 >= len(models) or not _can_try_nvidia_model_fallback(exc):
                 raise
-            print(f"[provider] nvidia model unavailable; trying fallback model={models[index + 1]}")
+            print(f"[provider] nvidia model unavailable status={exc.status_code} category={exc.category}; trying fallback model={models[index + 1]}")
     if last_error:
         raise last_error
     raise ProviderError("NVIDIA category model is not configured.", 503, provider="nvidia", category="configuration")
@@ -583,13 +787,11 @@ def _nvidia(images: list[UploadedImage], context: dict[str, Any]) -> str:
 
 def _nvidia_models() -> list[str]:
     configured_model = (os.environ.get("NVIDIA_CATEGORY_MODEL") or "").strip()
-    # The earlier 11B alias was not reliable in NVIDIA's hosted catalog. Keep
-    # old config backward-compatible by resolving it to the current GLM model.
-    primary = NVIDIA_DEFAULT_VISION_MODEL if configured_model in {
-        "meta/llama-3.2-11b-vision-instruct", ""
-    } else configured_model
     fallback = (os.environ.get("NVIDIA_FALLBACK_VISION_MODEL") or NVIDIA_FAST_FALLBACK_VISION_MODEL).strip()
-    return list(dict.fromkeys(model for model in (primary, fallback) if model))
+    if configured_model in {"meta/llama-3.2-11b-vision-instruct", ""}:
+        # The earlier 11B alias reached EOL; prefer fast Omni vision first and GLM second.
+        return list(dict.fromkeys(model for model in (fallback, NVIDIA_DEFAULT_VISION_MODEL) if model))
+    return list(dict.fromkeys(model for model in (configured_model, fallback) if model))
 
 
 def _nvidia_payload(model: str, content: list[dict[str, Any]]) -> dict[str, Any]:
@@ -597,7 +799,7 @@ def _nvidia_payload(model: str, content: list[dict[str, Any]]) -> dict[str, Any]
         "model": model,
         "messages": [{"role": "user", "content": content}],
         "temperature": 0.1,
-        "max_completion_tokens": 700,
+        "max_completion_tokens": 1800,
         "stream": False,
     }
     if model.startswith("z-ai/glm"):
@@ -661,13 +863,22 @@ def _post_openai_compatible(
         category = _provider_category(provider, response.status_code, upstream_error)
         retryable = _retryable_provider_status(response.status_code, category)
         if response.status_code >= 400:
+            retry_after_sec = _retry_after_seconds(response)
             # NVIDIA's hosted endpoint can hold a request while capacity is
             # unavailable. Retrying it consumes the entire web-request budget
             # and prevents the configured OpenRouter fallback from running.
             # Fail fast for NVIDIA and continue through the provider chain.
-            if attempts == 1 and retryable and provider != "nvidia" and _remaining_seconds(context) >= 5:
-                _provider_backoff(attempts, response)
-                continue
+            if provider != "nvidia" and retryable:
+                if context.get("background_worker") and response.status_code == 429 and attempts <= 2:
+                    wait_sec = min(32.0, (retry_after_sec + 1.0) if retry_after_sec is not None else 12.0)
+                    if _remaining_seconds(context) >= wait_sec + 15:
+                        print(f"[provider] {provider} status=429 retry_after={retry_after_sec} waiting={wait_sec:.1f}s")
+                        time.sleep(wait_sec)
+                        continue
+                elif attempts == 1 and _remaining_seconds(context) >= 5:
+                    _provider_backoff(attempts, response, context=context)
+                    continue
+            retry_after_int = int(math.ceil(retry_after_sec)) if retry_after_sec is not None else None
             raise ProviderError(
                 "Provider returned an error.",
                 response.status_code,
@@ -676,6 +887,8 @@ def _post_openai_compatible(
                 category=category,
                 retryable=retryable,
                 safe_message=_safe_provider_message(provider, response.status_code, category, upstream_error),
+                retry_after_seconds=retry_after_int,
+                upstream_error=upstream_error,
             )
         return _chat_response(response, provider=provider, model=model)
 
@@ -710,21 +923,40 @@ def _chat_response(response: requests.Response, provider: str | None = None, mod
 
 
 def _prompt(context: dict[str, Any]) -> str:
+    if context.get("custom_prompt"):
+        return str(context["custom_prompt"])
     defaults = context.get("seller_defaults") or {}
     location = defaults.get("location") or "Kettering, Ohio"
-    return f"{PROMPT}\n{_hint_prompt(context)}Seller location for description: {location}. Keep desc under 700 characters."
+    base = f"{PROMPT}\n{_hint_prompt(context)}Do not write seller location in cnote; end desc with 'Ships from {location}.' Keep desc under 700 characters."
+    manifest = context.get("photo_manifest")
+    return build_grouped_garment_prompt(base, manifest) if isinstance(manifest, list) and manifest else base
 
 
 def _zai_prompt(context: dict[str, Any]) -> str:
+    if context.get("custom_prompt"):
+        return str(context["custom_prompt"])
     defaults = context.get("seller_defaults") or {}
     location = defaults.get("location") or "Kettering, Ohio"
-    return f"{ZAI_PROMPT}\n{_hint_prompt(context)}Use only supported eBay category IDs. Seller location: {location}. Keep desc under 700 characters."
+    base = f"{ZAI_PROMPT}\n{_hint_prompt(context)}Use only supported eBay category IDs. Do not write seller location in cnote; end desc with 'Ships from {location}.' Keep desc under 700 characters."
+    manifest = context.get("photo_manifest")
+    return build_grouped_garment_prompt(base, manifest, compact=True) if isinstance(manifest, list) and manifest else base
 
 
 def _groq_prompt(context: dict[str, Any]) -> str:
+    if context.get("custom_prompt"):
+        return str(context["custom_prompt"])
     defaults = context.get("seller_defaults") or {}
     location = defaults.get("location") or "Kettering, Ohio"
-    return f"{ZAI_PROMPT}\n{_hint_prompt(context)}Return valid JSON only. Use supported eBay category IDs. Seller location: {location}. Keep desc under 700 characters."
+    cats = (
+        "Category IDs: 15724 women's tops; 63861 dresses; 63867 women's jeans/pants; "
+        "11484 sweaters; 57988 jackets; 63866 skirts; 185100 leggings; 15687 men's T-shirts; "
+        "11483 men's jeans; 57990 men's shirts/polos; 155183 sweatshirts; 93427 men's casual/boat shoes only; "
+        "15709 men's athletic/trail/hiking shoes; 95672 women's athletic shoes; 51581 girls' tops; "
+        "175525 baby/toddler tops (2T-5T); 169291 handbags/totes/cooler bags; 169284 backpacks. "
+    )
+    base = f"{ZAI_PROMPT}\n{_hint_prompt(context)}{cats}Return valid JSON only. Do not write seller location in cnote; end desc with 'Ships from {location}.' Keep desc under 700 characters."
+    manifest = context.get("photo_manifest")
+    return build_grouped_garment_prompt(base, manifest) if isinstance(manifest, list) and manifest else base
 
 
 def _analysis_hints(context: dict[str, Any]) -> dict[str, str]:
@@ -946,28 +1178,51 @@ def _reject_oversized_payload(provider: str, model: str, content: list[dict[str,
         )
 
 
-def _provider_backoff(attempt: int, response: requests.Response | None = None) -> None:
+def _provider_backoff(
+    attempt: int,
+    response: requests.Response | None = None,
+    *,
+    context: dict[str, Any] | None = None,
+) -> None:
     retry_after = _retry_after_seconds(response) if response is not None else None
     delay = retry_after if retry_after is not None else 0.25 * (2 ** max(0, attempt - 1))
-    time.sleep(max(0.1, min(MAX_PROVIDER_RETRY_DELAY_SECONDS, delay)))
+    cap = 22.0 if (context and context.get("background_worker") and retry_after is not None) else MAX_PROVIDER_RETRY_DELAY_SECONDS
+    time.sleep(max(0.1, min(cap, delay)))
 
 
 def _retry_after_seconds(response: requests.Response) -> float | None:
     headers = getattr(response, "headers", {})
-    value = headers.get("Retry-After") or headers.get("retry-after")
+    value = headers.get("Retry-After") or headers.get("retry-after") or headers.get("x-ratelimit-reset-tokens")
+    parsed_num = _parse_duration_seconds(value)
+    if parsed_num is not None:
+        return parsed_num
     if not value:
         return None
     try:
-        return max(0.0, float(value))
-    except (TypeError, ValueError):
-        pass
-    try:
-        parsed = parsedate_to_datetime(value)
-    except (TypeError, ValueError):
+        parsed = parsedate_to_datetime(str(value))
+    except (TypeError, ValueError, IndexError):
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
+
+
+def _parse_duration_seconds(value: Any) -> float | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    dur_match = re.fullmatch(r"(?:(\d+)m)?(\d+(?:\.\d+)?)s", text, re.I)
+    if dur_match:
+        mins = float(dur_match.group(1) or 0)
+        secs = float(dur_match.group(2) or 0)
+        return max(0.0, mins * 60.0 + secs)
+    if re.fullmatch(r"\d+m", text, re.I):
+        return float(text[:-1]) * 60.0
+    return None
 
 
 def _upstream_error_info(response: requests.Response) -> dict[str, str]:
@@ -1095,8 +1350,9 @@ def _parse_retry_after_header(value: str) -> int | None:
     text = str(value or "").strip()
     if not text:
         return None
-    if text.isdigit():
-        return max(0, int(text))
+    dur_secs = _parse_duration_seconds(text)
+    if dur_secs is not None:
+        return max(0, int(math.ceil(dur_secs)))
     try:
         when = parsedate_to_datetime(text)
     except (TypeError, ValueError, IndexError):

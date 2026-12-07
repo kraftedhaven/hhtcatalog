@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+from pathlib import Path
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -48,11 +49,28 @@ def storage_status() -> dict[str, Any]:
     return result
 
 
+def local_dev_storage_enabled() -> bool:
+    return (
+        storage_provider() == "local_dev"
+        and os.environ.get("LOCAL_DEV_PHOTO_STORAGE_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    )
+
+
+def _local_dev_root() -> Path:
+    return Path(os.environ.get("LOCAL_PHOTO_STORAGE_DIR", "/tmp/hht_dev_photos")).resolve()
+
+
+def _local_dev_base_url() -> str:
+    return os.environ.get("LOCAL_PHOTO_PUBLIC_BASE_URL", "").strip().rstrip("/")
+
+
 def _provider_configured(provider: str) -> bool:
     if provider == "supabase":
         return bool(os.environ.get("SUPABASE_URL") and os.environ.get("SUPABASE_SERVICE_ROLE_KEY") and os.environ.get("PHOTO_STORAGE_BUCKET"))
     if provider == "ibm_cos":
         return bool(os.environ.get("IBM_COS_ENDPOINT") and os.environ.get("IBM_COS_BUCKET") and os.environ.get("IBM_COS_ACCESS_KEY_ID") and os.environ.get("IBM_COS_SECRET_ACCESS_KEY"))
+    if provider == "local_dev":
+        return local_dev_storage_enabled() and _local_dev_base_url().startswith(("https://", "http://"))
     return False
 
 
@@ -64,19 +82,28 @@ def store_photo(*, seller_id: str, filename: str, mime_type: str, data: bytes, l
     if not data or len(data) > MAX_ORIGINAL_BYTES:
         raise PhotoStorageError("Photo is empty or exceeds the configured size limit.", 413, "payload_too_large")
     provider = storage_provider()
-    if provider not in {"supabase", "ibm_cos"} or not _provider_configured(provider):
+    if provider not in {"supabase", "ibm_cos", "local_dev"} or not _provider_configured(provider):
         raise PhotoStorageError("Persistent photo storage is not configured. Set PHOTO_STORAGE_PROVIDER and its provider credentials.", 503, "configuration")
 
     safe_listing = _safe_segment(listing_key)
     asset_id = str(uuid.uuid4())
-    original_key = f"{seller_id}/{safe_listing}/{asset_id}/original-{_safe_filename(filename)}"
+    original_name = f"original-{_safe_filename(filename)}"
+    original_key = f"{seller_id}/{safe_listing}/{asset_id}/{original_name}"
     derivative, derivative_type = _compress(data, mime_type)
     derivative_key = f"{seller_id}/{safe_listing}/{asset_id}/ebay.webp"
     checksum = hashlib.sha256(data).hexdigest()
 
     uploaded_keys = []
     try:
-        if provider == "supabase":
+        if provider == "local_dev":
+            local_orig = f"{asset_id}/{original_name}"
+            local_deriv = f"{asset_id}/ebay.webp"
+            _local_dev_write(local_orig, data)
+            uploaded_keys.append(local_orig)
+            _local_dev_write(local_deriv, derivative)
+            uploaded_keys.append(local_deriv)
+            public_url = f"{_local_dev_base_url()}/api/dev-photos/{asset_id}/ebay.webp"
+        elif provider == "supabase":
             _supabase_upload(original_key, data, mime_type)
             uploaded_keys.append(original_key)
             _supabase_upload(derivative_key, derivative, derivative_type)
@@ -123,12 +150,59 @@ def store_photo(*, seller_id: str, filename: str, mime_type: str, data: bytes, l
 def _delete_uploaded_objects(provider: str, keys: list[str]) -> None:
     for key in reversed(keys):
         try:
-            if provider == "supabase":
+            if provider == "local_dev":
+                _local_dev_delete(key)
+            elif provider == "supabase":
                 _supabase_delete(key)
             else:
                 _ibm_delete(key)
         except Exception:
             pass
+
+
+_DEV_ASSET_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_DEV_FILENAME_RE = re.compile(r"^(?:ebay\.webp|original-[A-Za-z0-9._-]{1,120})$")
+_DEV_URL_RE = re.compile(r"/api/dev-photos/([0-9a-f-]{36})/([A-Za-z0-9._-]+)$", re.I)
+
+
+def get_local_dev_photo_path(asset_id: str, filename: str) -> Path | None:
+    if not local_dev_storage_enabled():
+        return None
+    if not _DEV_ASSET_ID_RE.fullmatch(str(asset_id or "")) or not _DEV_FILENAME_RE.fullmatch(str(filename or "")):
+        return None
+    root = _local_dev_root()
+    target = (root / asset_id / filename).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None
+    return target if target.is_file() else None
+
+
+def read_local_dev_photo_bytes(url: str) -> bytes | None:
+    if not local_dev_storage_enabled():
+        return None
+    match = _DEV_URL_RE.search(str(url or "").strip().split("?", 1)[0])
+    if not match:
+        return None
+    path = get_local_dev_photo_path(match.group(1), match.group(2))
+    return path.read_bytes() if path else None
+
+
+def _local_dev_write(rel_key: str, data: bytes) -> None:
+    root = _local_dev_root()
+    dest = (root / rel_key).resolve()
+    dest.relative_to(root)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+
+
+def _local_dev_delete(rel_key: str) -> None:
+    root = _local_dev_root()
+    dest = (root / rel_key).resolve()
+    dest.relative_to(root)
+    if dest.is_file():
+        dest.unlink()
 
 
 def _compress(data: bytes, mime_type: str) -> tuple[bytes, str]:

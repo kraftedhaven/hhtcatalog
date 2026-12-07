@@ -22,7 +22,11 @@ export const CATEGORY_OPTIONS = [
     { value: '57990', label: "Men's Casual Shirts / Polos" },
     { value: '155183', label: "Men's Sweatshirts / Hoodies" },
     { value: '93427', label: "Men's Casual Shoes / Boat Shoes" },
-    { value: '169291', label: 'Handbags / Clutches / Crossbodies' },
+    { value: '15709', label: "Men's Athletic Shoes / Sneakers" },
+    { value: '95672', label: "Women's Athletic Shoes / Sneakers" },
+    { value: '51581', label: "Girls' Tops & T-Shirts" },
+    { value: '175525', label: "Baby & Toddler Tops & T-Shirts" },
+    { value: '169291', label: 'Handbags / Clutches / Crossbodies / Cooler Totes' },
     { value: '169284', label: 'Backpacks' }
 ];
 
@@ -90,11 +94,19 @@ export function listingReadiness(item = {}) {
 }
 
 function isBag(item) {
-    return ['169291', '169284'].includes(String(item.cat || '')) || /handbag|crossbody|clutch|backpack|tote|purse/i.test(item.type || '');
+    return ['169291', '169284'].includes(String(item.cat || '')) || /handbag|crossbody|clutch|backpack|tote|purse|cooler/i.test(item.type || '');
 }
 
 function isShoe(item) {
-    return String(item.cat || '') === '93427' || /shoe|sneaker|boot|loafer|sandal/i.test(item.type || '');
+    return ['93427', '15709', '95672'].includes(String(item.cat || '')) || /shoe|sneaker|trainer|trail|boot|loafer|sandal/i.test(item.type || '');
+}
+
+export function cleanPlaceholderValue(value) {
+    const text = String(value ?? '').trim();
+    if (!text) return '';
+    const lowered = text.toLowerCase();
+    if (lowered === 'not visible' || lowered === 'unknown' || lowered === 'n/a') return '';
+    return text;
 }
 
 export function reviewAspectId(name) {
