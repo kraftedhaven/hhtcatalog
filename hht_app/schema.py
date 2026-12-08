@@ -77,7 +77,9 @@ CATEGORY_IDS = {
     "men's sweatshirts/hoodies": "155183",
     "men's casual shoes/boat shoes": "93427",
     "men's athletic shoes/sneakers": "15709",
+    "men's athletic shoes": "15709",
     "women's athletic shoes/sneakers": "95672",
+    "women's athletic shoes": "95672",
     "girls' tops & t-shirts": "51581",
     "baby & toddler tops & t-shirts": "175525",
     "handbags/clutches/crossbodies": "169291",
@@ -141,10 +143,11 @@ def is_bag_listing(raw: dict[str, Any] | None) -> bool:
 def is_shoe_listing(raw: dict[str, Any] | None) -> bool:
     """Return True when the listing represents footwear."""
     data = raw or {}
-    category = _normalize_category(data.get("cat"), _text(data.get("type")))
     item_type = _text(data.get("type"))
+    title = _text(data.get("title"))
+    category = _normalize_category(data.get("cat"), item_type, title=title)
     return category in SHOE_CATEGORY_IDS or bool(
-        re.search(r"shoe|sneaker|trainer|trail|boot|loafer|sandal", item_type, re.I)
+        re.search(r"shoe|sneaker|trainer|trail|hiking|boot|loafer|sandal", f"{item_type} {title}", re.I)
     )
 
 
@@ -251,6 +254,21 @@ def _clean_trailing_title_punct(title: str) -> str:
     return cleaned
 
 
+def _strip_trailing_duplicate_brand(title: str, clean_brand: str) -> str:
+    if not clean_brand or not title.lower().startswith(clean_brand.lower()):
+        return title
+    brand_words = [w for w in re.findall(r"[a-z0-9]+", clean_brand.lower()) if w != "co"]
+    if not brand_words:
+        return title
+    sep = r"(?:\s*(?:&|and)?\s+)"
+    pattern = rf"\s+{sep.join(re.escape(w) for w in brand_words)}(?:\s+co\.?)?$"
+    tail = title[len(clean_brand):].strip()
+    stripped_tail = re.sub(pattern, "", tail, flags=re.I).strip()
+    if stripped_tail and stripped_tail != tail and len(stripped_tail.split()) >= 2:
+        return f"{clean_brand} {stripped_tail}"
+    return title
+
+
 def fit_title(value: str, brand: str = "") -> str:
     clean_brand = brand.strip()
     if clean_brand.casefold() in {"not visible", "unknown", "n/a", "none", "no brand"}:
@@ -258,6 +276,7 @@ def fit_title(value: str, brand: str = "") -> str:
     title = re.sub(r"\s+", " ", _text(value)).strip()
     if clean_brand and not title.lower().startswith(clean_brand.lower()):
         title = f"{clean_brand} {title}"
+    title = _strip_trailing_duplicate_brand(title, clean_brand)
     title = _clean_trailing_title_punct(title)
     if len(title) <= 80:
         return title

@@ -811,3 +811,174 @@ export function formatProvenanceEvidenceSummary(provenance, fields = ['brand', '
         })
         .join(' · ');
 }
+
+export function formatCompactPriceEvidence(evidence) {
+    const ev = asObject(evidence) || {};
+    if (ev.soldCount > 0) {
+        return `${ev.soldCount} sold comps · $${ev.soldLow.toFixed(2)}–$${ev.soldHigh.toFixed(2)}`;
+    }
+    if (ev.activeCount > 0) {
+        return `${ev.activeCount} active comps · $${ev.activeLow.toFixed(2)}–$${ev.activeHigh.toFixed(2)}`;
+    }
+    if (ev.aiEstimatedPrice) {
+        return `Photo estimate: $${ev.aiEstimatedPrice.toFixed(2)} · No live eBay comps`;
+    }
+    return 'No price tag or live eBay comps — enter your price';
+}
+
+const REQUIRED_BLOCKING_FIELDS = new Set(['title', 'price', 'cat', 'size']);
+const BAG_REVIEW_CATS = new Set(['169291', '169284']);
+
+function isBagListingForReview(listing) {
+    if (BAG_REVIEW_CATS.has(String(listing.cat || ''))) return true;
+    if (/bag|tote|cooler|backpack|purse|handbag/i.test(String(listing.type || ''))) return true;
+    return isNonApplicableFieldValue(listing.size);
+}
+
+function makeBlockingFix(field, label, reason, targetId, jumpLabel, suggestedValue = '', suggestedLabel = '') {
+    return {
+        status: 'fix',
+        kind: field === 'price' ? 'price' : 'required',
+        field,
+        label,
+        photoLabel: '',
+        reason,
+        targetId,
+        jumpLabel,
+        suggestedValue,
+        suggestedLabel,
+        alternativeValue: '',
+        alternativeLabel: '',
+        canKeepBlank: false,
+    };
+}
+
+function buildMissingPriceAction(listing, evidence) {
+    if (toPositiveNumber(listing.price) !== null) return null;
+    const est = toPositiveNumber(readProp(evidence, 'aiEstimatedPrice'));
+    if (est !== null) {
+        const estStr = est.toFixed(2);
+        return makeBlockingFix(
+            'price',
+            'Listing price',
+            `Photo estimate is $${estStr} without live eBay comps — confirm or type your price.`,
+            'review-price',
+            'Enter Price',
+            estStr,
+            `$${estStr}`,
+        );
+    }
+    return makeBlockingFix(
+        'price',
+        'Listing price',
+        'No retail price tag or live eBay comps — enter a fixed price above.',
+        'review-price',
+        'Enter Price',
+    );
+}
+
+function buildMissingTextAction(value, field, label, reason, targetId, jumpLabel) {
+    if (String(value || '').trim()) return null;
+    return makeBlockingFix(field, label, reason, targetId, jumpLabel);
+}
+
+function buildMissingSizeAction(listing) {
+    if (isBagListingForReview(listing)) return null;
+    return buildMissingTextAction(
+        listing.size,
+        'size',
+        'Label size',
+        'Confirm or enter the garment or shoe size.',
+        'review-aspect-size',
+        'Enter Size',
+    );
+}
+
+function collectMissingBlockingActions(listing, evidence) {
+    return [
+        buildMissingTextAction(listing.title, 'title', 'Listing title', 'Add a factual title before approving.', 'review-title', 'Edit Title'),
+        buildMissingTextAction(listing.cat, 'cat', 'eBay category', 'Select a matching eBay leaf category.', 'review-category', 'Choose Category'),
+        buildMissingSizeAction(listing),
+        buildMissingPriceAction(listing, evidence),
+    ].filter(Boolean);
+}
+
+function buildAlertOpeningAction(first, remainingFixes) {
+    const sug = first.suggestedValue || '';
+    const alt = first.alternativeValue || '';
+    return {
+        status: 'fix',
+        kind: 'uncertain',
+        field: first.field,
+        label: first.label,
+        photoLabel: first.photoLabel || '',
+        reason: first.reason,
+        targetId: first.targetId,
+        jumpLabel: `Edit ${first.label}`,
+        suggestedValue: sug,
+        suggestedLabel: first.suggestedLabel || sug,
+        alternativeValue: alt,
+        alternativeLabel: first.alternativeLabel || alt,
+        canKeepBlank: !REQUIRED_BLOCKING_FIELDS.has(first.field),
+        remainingFixes,
+    };
+}
+
+const READY_OPENING_ACTION = {
+    status: 'ready',
+    kind: 'ready',
+    field: '',
+    label: 'Ready to approve',
+    photoLabel: '',
+    reason: 'All required details are confirmed — tap Approve & Next to continue.',
+    targetId: '',
+    jumpLabel: '',
+    suggestedValue: '',
+    suggestedLabel: '',
+    alternativeValue: '',
+    alternativeLabel: '',
+    canKeepBlank: false,
+    remainingFixes: 0,
+};
+
+function resolveOpeningInputs(item, providedEvidence, providedAlerts) {
+    return {
+        listing: asObject(readProp(item, 'listing')) || {},
+        evidence: asObject(providedEvidence) || getMarketPricingEvidence(item),
+        alerts: Array.isArray(providedAlerts) ? providedAlerts : getUncertainFieldAlerts(item),
+    };
+}
+
+const JUDGMENT_ALERT_FIELDS = new Set(['brand', 'size', 'cat', 'cid', 'color', 'type', 'madeIn', 'mat', 'dept']);
+
+function isJudgmentAlert(alert) {
+    return JUDGMENT_ALERT_FIELDS.has(alert.field);
+}
+
+function buildReadyAction(optionalCount) {
+    const note = optionalCount > 0
+        ? ` ${optionalCount} optional detail${optionalCount === 1 ? '' : 's'} can stay blank (listed below).`
+        : '';
+    return {
+        ...READY_OPENING_ACTION,
+        reason: `${READY_OPENING_ACTION.reason}${note}`,
+        remainingFixes: 0,
+        optionalCount,
+    };
+}
+
+export function getOpeningReviewAction(item, providedEvidence = null, providedAlerts = null) {
+    const { listing, evidence, alerts } = resolveOpeningInputs(item, providedEvidence, providedAlerts);
+    const missing = collectMissingBlockingActions(listing, evidence);
+    const blocking = alerts.filter(isJudgmentAlert);
+    const optionalCount = alerts.length - blocking.length;
+    if (blocking.length > 0) {
+        const alertFields = new Set(blocking.map((a) => a.field));
+        const extraMissing = missing.filter((m) => !alertFields.has(m.field)).length;
+        return buildAlertOpeningAction(blocking[0], blocking.length - 1 + extraMissing);
+    }
+    if (missing.length > 0) {
+        return { ...missing[0], remainingFixes: missing.length - 1 };
+    }
+    return buildReadyAction(optionalCount);
+}

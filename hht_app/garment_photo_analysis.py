@@ -128,8 +128,9 @@ _EXPLICIT_SIZE_RE = re.compile(
     rf"(?:\b(?:Size|Tag\s*Size)\s*[:#-]?\s*|\bUS\s+UK\b[^\n]*?\b|-\s*)({_SIZE_TOKEN_BODY})(?:\s*-|\b)",
     re.I,
 )
+_SHOE_SIZE_NUM = r"\d{1,2}(?:\.\d|\s+\d/\d|[½⅓⅔¼¾])?"
 _SHOE_SIZE_LINE_RE = re.compile(
-    r"(?:\bUS\s+UK\s+(?:FR|EU)\b[^0-9\n]*(\d{1,2}(?:\.\d|[½])?)\b|\bUS\s*[:#-]?\s*(\d{1,2}(?:\.\d|[½])?)\s+(?:UK|FR|EUR?|JP|CHN)\b)",
+    rf"(?:\bUS\s+UK\s+(?:FR|EU)\b[^0-9\n]*({_SHOE_SIZE_NUM})\b|\bUS\s*[:#-]?\s*({_SHOE_SIZE_NUM})\s+(?:UK|FR|EUR?|JP|CHN)\b)",
     re.I,
 )
 _BARE_SIZE_TOKEN_RE = re.compile(r"\b(XXS|XS|S|M|L|XL|XXL|2XL|3XL|2T|3T|4T|5T|One\s*Size)\b")
@@ -209,21 +210,28 @@ def _normalize_attribute_casing(field: str, value: Any) -> str:
     return text
 
 
-def _normalize_shoe_size(raw_size: Any, tag_readings: list[dict[str, Any]], listing: dict[str, Any]) -> str:
-    text = _clean_text(raw_size, 80)
-    if not text or not is_shoe_listing(listing):
-        return text
-    tokens = re.findall(r"\d+(?:\.\d+|\s*[½⅓⅔¼¾]|\s+\d/\d)?", text)
-    is_multi_scale = len(tokens) >= 3 or bool(re.search(r"\b(?:UK|FR|EUR?|JP|CHN)\b", text, re.I))
-    if not is_multi_scale:
-        return text
+def _tag_extracted_us_size(tag_readings: list[dict[str, Any]]) -> str:
     for tr in tag_readings or []:
         if not isinstance(tr, dict):
             continue
         ext_size = _clean_text((tr.get("extractedFields") or {}).get("size") or "", 40)
         if re.match(r"^US\s+\d", ext_size, re.I):
             return ext_size
-    first_match = re.match(r"^(?:US\s*)?(\d{1,2}(?:\.\d|[½])?)\b", text, re.I)
+    return ""
+
+
+def _normalize_shoe_size(raw_size: Any, tag_readings: list[dict[str, Any]], listing: dict[str, Any]) -> str:
+    text = _clean_text(raw_size, 80)
+    if not text or not is_shoe_listing(listing):
+        return text
+    tag_size = _tag_extracted_us_size(tag_readings)
+    if tag_size:
+        return tag_size
+    tokens = re.findall(r"\d+(?:\.\d+|\s*[½⅓⅔¼¾]|\s+\d/\d)?", text)
+    is_multi_scale = len(tokens) >= 3 or bool(re.search(r"\b(?:UK|FR|EUR?|JP|CHN)\b", text, re.I))
+    if not is_multi_scale:
+        return text
+    first_match = re.match(r"^(?:US\s*)?(\d{1,2}(?:\.\d|\s+\d/\d|[½])?)\b", text, re.I)
     if first_match:
         return f"US {first_match.group(1)}"
     return text

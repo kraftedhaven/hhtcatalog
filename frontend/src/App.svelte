@@ -575,10 +575,12 @@
             if (nextCandidate) {
                 await openWorkspaceItemInReview(nextCandidate, latestBatch);
                 status = "Approved! Moved to next item.";
+                window.scrollTo(0, 0);
             } else {
                 const count = latestBatch.length || 1;
                 reviewApprovalMessage = `Approved! All ${count} item(s) in this batch are approved and ready.`;
                 status = reviewApprovalMessage;
+                window.scrollTo(0, 0);
             }
         } catch (err) {
             error = err?.message || "Complete required fields before approving.";
@@ -1976,7 +1978,7 @@
 </script>
 
 <AuthGate on:sessionChange={handleSessionChange}>
-    <div class="shell">
+    <div class="shell" class:mobile-item-review={tab === "edit" && Boolean(item.inventoryItemId)}>
         <header class="topbar">
             <div>
                 <h1>HHT eBay Listing Builder</h1>
@@ -2252,6 +2254,11 @@
             {#if item.inventoryItemId}
                 <div class="wide review-action-bar top-review-bar">
                     <div class="review-progress-meta">
+                        <button
+                            type="button"
+                            class="back-workspace-btn"
+                            on:click={() => (tab = "workspace")}
+                        >← Workspace</button>
                         <strong>
                             {reviewCurrentIdx >= 0
                                 ? `Item ${reviewCurrentIdx + 1} of ${reviewBatchItems.length}`
@@ -2286,17 +2293,14 @@
                         </button>
                         <button
                             type="button"
+                            class="save-review-btn"
                             disabled={loading || !reviewHasEdits}
                             on:click={saveReviewItemToWorkspace}
                         >{loading ? "Saving..." : "Save changes"}</button>
-                        <button
-                            type="button"
-                            on:click={() => (tab = "workspace")}
-                        >← Back to Workspace</button>
                     </div>
                 </div>
                 <ListingDraftPreview
-                    {item}
+                    bind:item
                     revision={reviewRevision}
                     hasEdits={reviewHasEdits}
                     provenance={reviewProvenance}
@@ -2366,13 +2370,15 @@
                             )}. Confirm them against the photos before export.
                         </p>{/if}
                 </div>
-                <label class="field wide"
-                    ><span>Title <em>{titleLength}/80</em></span><input
-                        id="review-title"
-                        bind:value={item.title}
-                        maxlength="80"
-                    /></label
-                >
+                {#if !item.inventoryItemId}
+                    <label class="field wide"
+                        ><span>Title <em>{titleLength}/80</em></span><input
+                            id="review-title"
+                            bind:value={item.title}
+                            maxlength="80"
+                        /></label
+                    >
+                {/if}
                 {#if item.titleCandidates && Object.keys(item.titleCandidates).length}
                     <div class="wide notice info">
                         <strong>Title options (SEO-safe)</strong>
@@ -2419,13 +2425,15 @@
                         </div>
                     </div>
                 {/if}
-                <label class="field"
-                    ><span>Price</span><input
-                        id="review-price"
-                        bind:value={item.price}
-                        inputmode="decimal"
-                    /></label
-                >
+                {#if !item.inventoryItemId}
+                    <label class="field"
+                        ><span>Price</span><input
+                            id="review-price"
+                            bind:value={item.price}
+                            inputmode="decimal"
+                        /></label
+                    >
+                {/if}
                 <label class="field"
                     ><span>SKU / Custom label</span><input
                         bind:value={item.sku}
@@ -3011,9 +3019,9 @@
 <style>
     .review-action-bar {
         display: grid;
-        gap: 8px;
-        margin-bottom: 12px;
-        padding: 12px;
+        gap: 6px;
+        margin-bottom: 10px;
+        padding: 10px 12px;
         border: 1px solid #bfdbfe;
         border-radius: 8px;
         background: #eff6ff;
@@ -3025,6 +3033,14 @@
         align-items: center;
         gap: 8px;
         font-size: 13px;
+    }
+    .back-workspace-btn {
+        min-height: 28px;
+        padding: 3px 8px;
+        font-size: 12px;
+        border-color: #93c5fd;
+        background: #ffffff;
+        color: #1e3a8a;
     }
     .pill-approved {
         padding: 2px 8px;
@@ -3038,7 +3054,7 @@
         margin: 0;
         font-weight: 700;
         color: #166534;
-        font-size: 13px;
+        font-size: 12px;
     }
     .review-primary-actions,
     .review-bottom-actions {
@@ -3046,17 +3062,68 @@
         flex-wrap: wrap;
         gap: 8px;
     }
+    .review-primary-actions .approve-next-btn {
+        flex: 1 1 170px;
+    }
     .approve-next-btn {
         background: #0f766e;
         border-color: #0f766e;
     }
 
     @media (max-width: 640px) {
+        .shell.mobile-item-review {
+            padding: 8px 10px 14px;
+        }
+        .shell.mobile-item-review .topbar {
+            margin: -8px -10px 6px;
+            padding: 7px 10px;
+        }
+        .shell.mobile-item-review .topbar h1 {
+            font-size: 15px;
+        }
+        .shell.mobile-item-review .topbar p,
+        .shell.mobile-item-review .tabs {
+            display: none;
+        }
+        .shell.mobile-item-review > .notice {
+            margin-bottom: 6px;
+            padding: 5px 10px;
+            font-size: 12px;
+        }
+        .shell.mobile-item-review > .notice p {
+            margin: 0;
+        }
+        .shell.mobile-item-review .review-action-bar {
+            margin-bottom: 8px;
+            padding: 8px 10px;
+            gap: 6px;
+        }
+        .shell.mobile-item-review :global(.review-overview) {
+            padding: 10px;
+            margin-bottom: 10px;
+        }
         .shell .form input:not([type="checkbox"]), .shell .form textarea, .shell .form select { font-size: 16px; max-width: 100%; }
-        .shell .form button,
-        .review-primary-actions button { min-height: 44px; }
-        .review-primary-actions { flex-direction: column; align-items: stretch; }
-        .review-primary-actions button { width: 100%; }
+        .shell .form button { min-height: 44px; }
+        .review-primary-actions {
+            flex-direction: row;
+            flex-wrap: nowrap;
+            align-items: center;
+            gap: 6px;
+        }
+        .review-primary-actions button {
+            min-height: 40px;
+            padding: 7px 10px;
+            font-size: 14px;
+        }
+        .review-primary-actions .approve-next-btn {
+            flex: 1 1 auto;
+            width: auto;
+        }
+        .review-primary-actions .save-review-btn {
+            flex: 0 0 auto;
+            width: auto;
+            font-size: 13px;
+        }
     }
 
 </style>

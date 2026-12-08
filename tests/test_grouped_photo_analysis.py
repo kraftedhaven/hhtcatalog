@@ -473,8 +473,25 @@ class GroupedPhotoAnalysisTests(unittest.TestCase):
         )
         self.assertEqual(focus_imgs, [])
 
-        # 9. fit_title never prepends 'Not visible' and duration parser handles decimal/s headers
+        # 9. fit_title never prepends 'Not visible', strips trailing duplicate brand words, and shoe size normalizes even when type is None
         self.assertEqual(fit_title("Review Needed Item", "Not visible"), "Review Needed Item")
+        self.assertEqual(
+            fit_title("Tote Bag Light Blue and Dark Green Business Pleasure", "Business & Pleasure"),
+            "Business & Pleasure Tote Bag Light Blue and Dark Green",
+        )
+        type_less_shoe = normalize_grouped_photo_analysis(
+            {
+                "title": "Adidas Terrex Hiking Shoes Size 14 13 1/2 49 3/2 320 305 Beige",
+                "brand": "Adidas",
+                "cat": "Men's Athletic Shoes",
+                "type": None,
+                "size": "14 13 1/2 49 3/2 320 305",
+                "tagReadings": [{"photoIndex": 1, "tagType": "size_tag", "rawText": "MADE IN CHINA US 14 UK 13 1/2 FR 49 2/3 JP 320 CHN 305"}],
+            },
+            imgs,
+        )
+        self.assertEqual(type_less_shoe["size"], "US 14")
+        self.assertIn("US 14", type_less_shoe["title"])
         self.assertEqual(providers._parse_retry_after_header("12.4"), 13)
         self.assertEqual(providers._parse_retry_after_header("8.5s"), 9)
 

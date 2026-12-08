@@ -7,9 +7,11 @@ import {
     buildMobileDescription,
     combinePatchMaps,
     findFirstMissingFieldTarget,
+    formatCompactPriceEvidence,
     formatPhotoSourceLabel,
     formatProvenanceClassification,
     getMarketPricingEvidence,
+    getOpeningReviewAction,
     getPriceTiers,
     getTitleCandidateEntries,
     getUncertainFieldAlerts,
@@ -261,13 +263,77 @@ test('mobile review helpers format photo labels, 1-tap uncertain suggestions, an
 });
 
 test('mobile review and draft preview components expose cover selection, 1-tap callouts, eBay gaps, and Approve & Next', () => {
-    for (const marker of ['Make cover', 'Listing at a glance', 'Needs your call', 'Needs real eBay data', 'Seller Hub draft preview']) {
+    for (const marker of [
+        'Opening review summary',
+        'First thing to fix',
+        'Price and supporting evidence',
+        'Make cover',
+        'Listing at a glance',
+        'Needs your call',
+        'Needs real eBay data',
+        'Seller Hub draft preview',
+    ]) {
         assert.ok(previewComponent.includes(marker), `missing preview marker: ${marker}`);
     }
     assert.ok(appComponent.includes('Approve &amp; Next'));
+    assert.ok(appComponent.includes('bind:item'));
     assert.ok(appComponent.includes('chooseCover'));
     assert.ok(appComponent.includes('applySuggestion'));
     assert.ok(!appComponent.includes('`${field}: ${source}`'), 'legacy [object Object] provenance interpolation must be removed');
+});
+
+test('getOpeningReviewAction prioritizes uncertain judgment calls, then missing price/required fields, then Ready to approve', () => {
+    const toteWithUncertainBrand = {
+        listing: {
+            title: 'Tote Bag Light Blue and Dark Green',
+            cat: '169291',
+            type: 'Tote Bag',
+            price: '',
+            brand: '',
+            uncertainFields: [{ field: 'brand', suggestedValue: 'Business & Pleasure', reason: 'Confirm stylized patch logo.' }],
+        },
+        provenance: {},
+        photos: [],
+    };
+    const step1 = getOpeningReviewAction(toteWithUncertainBrand);
+    assert.equal(step1.status, 'fix');
+    assert.equal(step1.field, 'brand');
+    assert.equal(step1.suggestedValue, 'Business & Pleasure');
+    assert.equal(step1.canKeepBlank, true);
+    assert.equal(step1.remainingFixes, 1);
+
+    const shirtWithPhotoEstimate = {
+        listing: {
+            title: 'Baby Phat Toddler T-Shirt Size 2T Beige',
+            cat: '175525',
+            type: 'T-Shirt',
+            size: '2T',
+            brand: 'Baby Phat',
+            price: '',
+            aiEstimatedPrice: 12.0,
+        },
+        provenance: {},
+        photos: [],
+    };
+    const ev = getMarketPricingEvidence(shirtWithPhotoEstimate);
+    assert.equal(formatCompactPriceEvidence(ev), 'Photo estimate: $12.00 · No live eBay comps');
+    const step2 = getOpeningReviewAction(shirtWithPhotoEstimate, ev);
+    assert.equal(step2.status, 'fix');
+    assert.equal(step2.field, 'price');
+    assert.equal(step2.suggestedValue, '12.00');
+    assert.equal(step2.suggestedLabel, '$12.00');
+
+    const readyItem = {
+        listing: {
+            ...shirtWithPhotoEstimate.listing,
+            price: '18.00',
+        },
+        provenance: {},
+        photos: [],
+    };
+    const step3 = getOpeningReviewAction(readyItem);
+    assert.equal(step3.status, 'ready');
+    assert.equal(step3.label, 'Ready to approve');
 });
 
 

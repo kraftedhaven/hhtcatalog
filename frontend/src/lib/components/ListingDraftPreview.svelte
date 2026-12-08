@@ -3,7 +3,9 @@
     import { inventoryDraftPreview } from "$lib/api";
     import { reviewAspectId } from "$lib/ebay.js";
     import {
+        formatCompactPriceEvidence,
         getMarketPricingEvidence,
+        getOpeningReviewAction,
         getPhotoTagReadings,
         getUncertainFieldAlerts,
         getVisibleConditionIssues,
@@ -31,42 +33,58 @@
         "Item photo URL": "review-photos",
     };
 
-    $: refresh(item.inventoryItemId, revision);
-    $: wrappedItem = {
-        id: item.inventoryItemId,
-        listing: item,
-        provenance: provenance || {},
-        photos: item.photos || preview?.photos || [],
+    const CONDITION_LABELS = {
+        "1000": "1000 · New with tags",
+        "1500": "1500 · New without tags",
+        "3000": "3000 · Pre-owned",
+        "4000": "4000 · Very Good",
+        "5000": "5000 · Good",
+        "6000": "6000 · Acceptable",
     };
-    $: orderedPhotos = (() => {
-        const raw = preview?.photos?.length ? preview.photos : (item.photos || []);
-        if (raw.length > 0) {
-            const hasExplicitCover = raw.some((p) => Boolean(p.isCover));
-            const arranged = hasExplicitCover
-                ? [...raw].sort((a, b) => Number(Boolean(b.isCover)) - Number(Boolean(a.isCover)))
-                : raw;
-            return arranged.map((p, idx) => ({
+
+    function arrangePhotoRecords(raw) {
+        const hasExplicitCover = raw.some((p) => Boolean(p.isCover));
+        const arranged = hasExplicitCover
+            ? [...raw].sort((a, b) => Number(Boolean(b.isCover)) - Number(Boolean(a.isCover)))
+            : raw;
+        return arranged
+            .map((p, idx) => ({
                 id: p.id || "",
                 url: p.storageUrl || p.previewUrl || "",
                 filename: p.originalFilename || `Photo ${idx + 1}`,
                 isCover: hasExplicitCover ? Boolean(p.isCover) : idx === 0,
                 position: idx,
-            })).filter((p) => p.url);
-        }
-        return String(preview?.fields.find(([field]) => field === "Item photo URL")?.[1] || item.pic || "")
+            }))
+            .filter((p) => p.url);
+    }
+
+    function fallbackUrlPhotos(previewFields, pic) {
+        const previewUrlStr = previewFields?.find(([field]) => field === "Item photo URL")?.[1];
+        return String(previewUrlStr || pic || "")
             .split(/[\s|]+/)
             .filter((url) => url.startsWith("https://"))
-            .map((url, idx) => ({ id: "", url, filename: `Photo ${idx + 1}`, isCover: idx === 0, position: idx }));
-    })();
-    $: coverPhoto = orderedPhotos[0] || null;
-    $: evidence = getMarketPricingEvidence({ listing: item });
-    $: uncertainAlerts = getUncertainFieldAlerts(wrappedItem);
-    $: tagReadings = getPhotoTagReadings(wrappedItem);
-    $: conditionIssues = getVisibleConditionIssues(wrappedItem);
-    $: ebayDataNeeded = preview?.ebayDataNeeded || {
-        pricing: evidence.hasMarketEvidence ? [] : ["Live sold & active comparables (requires eBay Browse / Sold Comps credentials)"],
-        category: preview?.taxonomyAvailable ? [] : ["Live eBay leaf category & required specifics (EBAY_TAXONOMY_ENABLED=true)"],
-    };
+            .map((url, idx) => ({
+                id: "",
+                url,
+                filename: `Photo ${idx + 1}`,
+                isCover: idx === 0,
+                position: idx,
+            }));
+    }
+
+    function buildOrderedPhotos(previewObj, currentItem) {
+        const raw = previewObj?.photos?.length ? previewObj.photos : (currentItem?.photos || []);
+        if (raw.length > 0) return arrangePhotoRecords(raw);
+        return fallbackUrlPhotos(previewObj?.fields, currentItem?.pic);
+    }
+
+    function conditionLabel(cid) {
+        return CONDITION_LABELS[String(cid || "")] || `Condition ${cid || "Unset"}`;
+    }
+
+    function focusPriceInput() {
+        document.getElementById("review-price")?.focus();
+    }
 
     async function refresh(itemId, _revision) {
         if (!itemId) return;
@@ -84,84 +102,187 @@
         }
     }
 
-    function conditionLabel(cid) {
-        const labels = {
-            "1000": "1000 · New with tags",
-            "1500": "1500 · New without tags",
-            "3000": "3000 · Pre-owned",
-            "4000": "4000 · Very Good",
-            "5000": "5000 · Good",
-            "6000": "6000 · Acceptable",
-        };
-        return labels[String(cid || "")] || `Condition ${cid || "Unset"}`;
-    }
+    $: previewItemId = item?.inventoryItemId || "";
+    $: refresh(previewItemId, revision);
+    $: wrappedItem = {
+        id: previewItemId,
+        listing: item,
+        provenance: provenance || {},
+        photos: item.photos || preview?.photos || [],
+    };
+    $: orderedPhotos = buildOrderedPhotos(preview, item);
+    $: coverPhoto = orderedPhotos[0] || null;
+    $: secondaryPhotos = orderedPhotos.slice(1);
+    $: evidence = getMarketPricingEvidence({ listing: item });
+    $: priceEvidenceLine = formatCompactPriceEvidence(evidence);
+    $: uncertainAlerts = getUncertainFieldAlerts(wrappedItem);
+    $: openingAction = getOpeningReviewAction(wrappedItem, evidence, uncertainAlerts);
+    $: tagReadings = getPhotoTagReadings(wrappedItem);
+    $: conditionIssues = getVisibleConditionIssues(wrappedItem);
+    $: ebayDataNeeded = preview?.ebayDataNeeded || {
+        pricing: evidence.hasMarketEvidence ? [] : ["Live sold & active comparables (requires eBay Browse / Sold Comps credentials)"],
+        category: preview?.taxonomyAvailable ? [] : ["Live eBay leaf category & required specifics (EBAY_TAXONOMY_ENABLED=true)"],
+    };
 </script>
 
 <section class="panel review-overview" aria-label="Listing review overview">
-    <h2>Review Listing</h2>
-    <nav aria-label="Edit listing fields">
-        {#each Object.entries(fieldTargets) as [label, id]}
-            <a href={"#" + id}>{label === "Item photo URL" ? "Photos" : label}</a>
-        {/each}
-        <a href="#review-specifics">Item specifics</a>
-        <a href="#review-policies">eBay policies</a>
-    </nav>
+    <div class="overview-head">
+        <h2>Review Listing</h2>
+        <details class="jump-drawer">
+            <summary>Jump to field</summary>
+            <nav aria-label="Edit listing fields">
+                {#each Object.entries(fieldTargets) as [label, id]}
+                    <a href={"#" + id}>{label === "Item photo URL" ? "Photos" : label}</a>
+                {/each}
+                <a href="#review-specifics">Item specifics</a>
+                <a href="#review-policies">eBay policies</a>
+            </nav>
+        </details>
+    </div>
 
-    <section id="review-photos">
-        <div class="section-row">
-            <h3>Photos ({orderedPhotos.length})</h3>
-            {#if preview?.coverConfirmedBySeller}
-                <span class="pill ok">Cover confirmed by you</span>
-            {:else if preview?.suggestedCoverReason}
-                <span class="pill info">Suggested cover first</span>
-            {/if}
-        </div>
-        {#if preview?.suggestedCoverReason}
-            <p class="muted-note">{preview.suggestedCoverReason}</p>
-        {/if}
-        {#if coverPhoto}
-            <div class="cover-hero">
-                <img src={coverPhoto.url} alt="Primary eBay cover" class="cover-img" />
-                <div class="cover-meta">
-                    <span class="pill ok">Cover #1 · {coverPhoto.filename}</span>
-                    {#if orderedPhotos.length > 1}
-                        <small>Tap "Make cover" on any photo below to swap the main thumbnail.</small>
+    <section class="opening-card" aria-label="Opening review summary">
+        <div id="review-photos" class="opening-cover-row">
+            {#if coverPhoto}
+                <div class="cover-box">
+                    <img src={coverPhoto.url} alt="Primary eBay cover" class="cover-img" />
+                </div>
+                <div class="cover-side">
+                    <div class="cover-meta">
+                        <span class="pill ok">Cover #1 · {coverPhoto.filename}</span>
+                        {#if preview?.coverConfirmedBySeller}
+                            <span class="pill ok">Confirmed</span>
+                        {:else if preview?.suggestedCoverReason}
+                            <span class="pill info">Suggested cover</span>
+                        {/if}
+                    </div>
+                    {#if secondaryPhotos.length}
+                        <div class="mini-thumbs" aria-label="Alternate photos">
+                            {#each secondaryPhotos as photo, idx}
+                                <div class="mini-thumb">
+                                    <img src={photo.url} alt={"Listing photo " + (idx + 2)} loading="lazy" />
+                                    <div class="mini-thumb-actions">
+                                        <span>#{idx + 2}</span>
+                                        {#if photo.id}
+                                            <button
+                                                type="button"
+                                                class="make-cover-btn"
+                                                on:click={() => dispatch("chooseCover", photo.id)}
+                                            >
+                                                Make cover
+                                            </button>
+                                        {/if}
+                                    </div>
+                                </div>
+                            {/each}
+                        </div>
+                    {:else}
+                        <p class="muted-note">1 photo attached to this item.</p>
                     {/if}
                 </div>
-            </div>
-            {#if orderedPhotos.length > 1}
-                <div class="review-photos">
-                    {#each orderedPhotos as photo, position}
-                        <div class="thumb-card" class:active={position === 0}>
-                            <img src={photo.url} alt={"Listing photo " + (position + 1)} loading="lazy" />
-                            <div class="thumb-footer">
-                                <span>#{position + 1}</span>
-                                {#if position > 0 && photo.id}
-                                    <button
-                                        type="button"
-                                        class="make-cover-btn"
-                                        on:click={() => dispatch("chooseCover", photo.id)}
-                                    >
-                                        Make cover
-                                    </button>
-                                {:else if position === 0}
-                                    <span class="cover-label">Cover</span>
-                                {/if}
-                            </div>
-                        </div>
-                    {/each}
-                </div>
+            {:else if !loading && !error}
+                <p class="muted-note">Add photos to this item in the Inventory Workspace.</p>
             {/if}
-        {:else if !loading && !error}
-            <p>Add photos to this item in the Inventory Workspace.</p>
-        {/if}
+        </div>
+
+        <label class="opening-field" for="review-title">
+            <span class="opening-label">
+                <span>Title</span>
+                <em>{String(item.title || "").length}/80</em>
+            </span>
+            <input
+                id="review-title"
+                bind:value={item.title}
+                maxlength="80"
+                placeholder="Confirmed brand, item type, size, color"
+            />
+        </label>
+
+        <div class="opening-price-box" aria-label="Price and supporting evidence">
+            <label class="opening-label" for="review-price">
+                <span>Price ($)</span>
+                <span class="price-evidence-inline">{priceEvidenceLine}</span>
+            </label>
+            <div class="price-input-row">
+                <input
+                    id="review-price"
+                    bind:value={item.price}
+                    inputmode="decimal"
+                    placeholder="Enter fixed price (e.g. 24.00)"
+                />
+                {#if evidence.aiEstimatedPrice && Number(item.price) !== evidence.aiEstimatedPrice}
+                    <button
+                        type="button"
+                        class="chip-btn"
+                        on:click={() => dispatch("applySuggestion", { field: "price", value: evidence.aiEstimatedPrice.toFixed(2) })}
+                    >
+                        Use "${evidence.aiEstimatedPrice.toFixed(2)}"
+                    </button>
+                {/if}
+            </div>
+        </div>
+
+        <div
+            id="first-fix-card"
+            class="first-fix-card"
+            class:ready={openingAction.status === "ready"}
+            aria-label="First thing to fix"
+        >
+            {#if openingAction.status === "fix"}
+                <div class="first-fix-head">
+                    <span class="fix-tag">First to fix</span>
+                    <strong>{openingAction.label}</strong>
+                    {#if openingAction.photoLabel}<span class="pill info">{openingAction.photoLabel}</span>{/if}
+                    {#if openingAction.remainingFixes > 0}
+                        <span class="more-fixes">+{openingAction.remainingFixes} more</span>
+                    {/if}
+                </div>
+                <p class="fix-reason">{openingAction.reason}</p>
+                <div class="call-actions">
+                    {#if openingAction.suggestedValue}
+                        <button
+                            type="button"
+                            class="chip-btn"
+                            on:click={() => dispatch("applySuggestion", { field: openingAction.field, value: openingAction.suggestedValue })}
+                        >
+                            Use "{openingAction.suggestedLabel}"
+                        </button>
+                    {/if}
+                    {#if openingAction.alternativeValue && openingAction.alternativeValue !== openingAction.suggestedValue}
+                        <button
+                            type="button"
+                            class="chip-btn"
+                            on:click={() => dispatch("applySuggestion", { field: openingAction.field, value: openingAction.alternativeValue })}
+                        >
+                            Use "{openingAction.alternativeLabel}"
+                        </button>
+                    {/if}
+                    {#if openingAction.canKeepBlank}
+                        <button
+                            type="button"
+                            class="chip-btn ghost-chip"
+                            on:click={() => dispatch("applySuggestion", { field: openingAction.field, value: "" })}
+                        >
+                            Leave blank
+                        </button>
+                    {/if}
+                    {#if openingAction.targetId === "review-price"}
+                        <button type="button" class="inline-link-btn" on:click={focusPriceInput}>Enter Price</button>
+                    {:else if openingAction.targetId}
+                        <a href={"#" + openingAction.targetId}>{openingAction.jumpLabel}</a>
+                    {/if}
+                </div>
+            {:else}
+                <div class="first-fix-head">
+                    <span class="pill ok">{openingAction.label}</span>
+                </div>
+                <p class="fix-reason">{openingAction.reason}</p>
+            {/if}
+        </div>
     </section>
 
     <section class="glance-card" aria-label="Listing at a glance">
         <h3>Listing at a glance</h3>
         <dl>
-            <dt>Title</dt>
-            <dd>{item.title || "Needs title"}</dd>
             <dt>Category</dt>
             <dd>{item.categoryName ? `${item.categoryName} (${item.cat})` : (item.cat || "Needs category")}</dd>
             <dt>Condition</dt>
@@ -176,9 +297,6 @@
             <h3>{uncertainAlerts.length ? "Needs your call" : "Observed tag & condition evidence"}</h3>
             {#if uncertainAlerts.length}
                 <p class="muted-note">Uncertain values stay blank until you tap a suggestion or type your value.</p>
-            {/if}
-
-            {#if uncertainAlerts.length}
                 <div class="call-list">
                     {#each uncertainAlerts as alert}
                         <div class="call-item">
@@ -273,7 +391,7 @@
     <section id="review-policies">
         <h3>eBay policies</h3>
         {#if preview?.missingPolicies.length}
-            <p>Set the missing Inventory API values in the Heroku app’s Config Vars.</p>
+            <p class="muted-note">Sandbox / unconfigured Inventory API settings (set in Heroku Config Vars only when direct Inventory API publishing is enabled):</p>
             <ul>
                 {#each preview.missingPolicies as policy}
                     <li>{policy.label} <code>{policy.setting}</code></li>
@@ -282,7 +400,7 @@
         {:else if preview}
             <p>Shipping, payment, return policy IDs and inventory location are configured.</p>
         {/if}
-        <p>Seller Hub business policies are selected in eBay before publishing.</p>
+        <p>Seller Hub CSV drafts select business policies in eBay before publishing.</p>
     </section>
 
     <section aria-label="Saved Seller Hub draft preview">
@@ -292,7 +410,7 @@
             <p role="status">Loading saved draft preview…</p>
         {:else if error}
             <p role="alert">{error}</p>
-            <button type="button" on:click={() => refresh(item.inventoryItemId, revision)}>Retry preview</button>
+            <button type="button" on:click={() => refresh(previewItemId, revision)}>Retry preview</button>
         {:else if preview}
             {#if preview.issues.length}
                 <ul class="review-issues">
@@ -330,37 +448,58 @@
 </section>
 
 <style>
-    .review-overview { display: grid; gap: 1rem; min-width: 0; overflow-wrap: anywhere; }
+    .review-overview { display: grid; gap: .85rem; min-width: 0; overflow-wrap: anywhere; }
+    .overview-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem; }
     h2, h3 { font-weight: 700; margin: 0; }
-    h2 { font-size: 1.25rem; }
+    h2 { font-size: 1.05rem; }
     section { display: grid; gap: .45rem; min-width: 0; }
-    .section-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem; }
-    nav { display: flex; flex-wrap: wrap; gap: .25rem .75rem; }
-    nav a { min-height: 44px; display: inline-flex; align-items: center; }
+    .jump-drawer summary { cursor: pointer; font-size: .82rem; font-weight: 700; color: #1d4ed8; }
+    .jump-drawer nav { display: flex; flex-wrap: wrap; gap: .2rem .65rem; margin-top: .35rem; }
+    .jump-drawer nav a { min-height: 36px; display: inline-flex; align-items: center; font-size: .84rem; }
     a { text-decoration: underline; }
-    .muted-note { color: #475569; font-size: .88rem; margin: 0; }
-    .pill { display: inline-block; width: fit-content; max-width: 100%; font-size: .78rem; font-weight: 700; padding: .15rem .5rem; border-radius: 999px; border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; }
+    .muted-note { color: #475569; font-size: .84rem; margin: 0; }
+    .pill { display: inline-block; width: fit-content; max-width: 100%; font-size: .74rem; font-weight: 700; padding: .12rem .45rem; border-radius: 999px; border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; }
     .pill.ok { background: #dcfce7; border-color: #86efac; color: #166534; }
     .pill.info { background: #dbeafe; border-color: #93c5fd; color: #1e40af; }
     .pill.warn { background: #fef3c7; border-color: #fcd34d; color: #92400e; }
-    .cover-hero { display: grid; gap: .4rem; padding: .5rem; border: 1px solid #cbd5e1; border-radius: .6rem; background: #f8fafc; }
-    .cover-img { width: 100%; max-height: 260px; object-fit: contain; border-radius: .4rem; background: #ffffff; }
-    .cover-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem; font-size: .82rem; color: #475569; }
-    .review-photos { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: .5rem; }
-    .thumb-card { display: grid; gap: .3rem; padding: .35rem; border: 1px solid #cbd5e1; border-radius: .5rem; background: #ffffff; }
-    .thumb-card.active { border-color: #2563eb; box-shadow: 0 0 0 1px #2563eb; }
-    .thumb-card img { width: 100%; height: 92px; object-fit: cover; border-radius: .35rem; background: #f1f5f9; }
-    .thumb-footer { display: flex; align-items: center; justify-content: space-between; gap: .35rem; font-size: .78rem; }
-    .cover-label { font-weight: 700; color: #1d4ed8; }
-    .make-cover-btn { min-height: 36px; padding: .2rem .55rem; font-size: .76rem; font-weight: 700; border-radius: 999px; border: 1px solid #2563eb; background: #eff6ff; color: #1d4ed8; cursor: pointer; }
+
+    .opening-card { display: grid; gap: .55rem; padding: .65rem; border: 1px solid #cbd5e1; border-radius: .65rem; background: #f8fafc; }
+    .opening-cover-row { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: .6rem; align-items: start; }
+    .cover-box { width: 104px; height: 104px; border: 1px solid #cbd5e1; border-radius: .5rem; background: #ffffff; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+    .cover-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .cover-side { display: grid; gap: .35rem; min-width: 0; }
+    .cover-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem; }
+    .mini-thumbs { display: flex; flex-wrap: wrap; gap: .35rem; }
+    .mini-thumb { display: flex; align-items: center; gap: .35rem; padding: .2rem .35rem; border: 1px solid #cbd5e1; border-radius: .45rem; background: #ffffff; }
+    .mini-thumb img { width: 42px; height: 42px; object-fit: cover; border-radius: .3rem; background: #f1f5f9; flex-shrink: 0; }
+    .mini-thumb-actions { display: grid; gap: .15rem; font-size: .72rem; color: #475569; }
+    .make-cover-btn { min-height: 28px; padding: .15rem .45rem; font-size: .72rem; font-weight: 700; border-radius: 999px; border: 1px solid #2563eb; background: #eff6ff; color: #1d4ed8; cursor: pointer; }
+
+    .opening-field, .opening-price-box { display: grid; gap: .22rem; min-width: 0; }
+    .opening-label { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .35rem; font-size: .74rem; font-weight: 800; text-transform: uppercase; color: #334155; }
+    .opening-label em { font-style: normal; font-weight: 600; color: #64748b; text-transform: none; }
+    .price-evidence-inline { font-size: .74rem; font-weight: 600; text-transform: none; color: #0f172a; }
+    .opening-field input, .price-input-row input { width: 100%; min-width: 0; min-height: 38px; padding: .4rem .55rem; border: 1px solid #94a3b8; border-radius: .45rem; background: #ffffff; color: #0f172a; font-size: 16px; }
+    .price-input-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+    .price-input-row input { flex: 1 1 130px; }
+
+    .first-fix-card { display: grid; gap: .3rem; padding: .55rem .65rem; border-radius: .55rem; border: 1px solid #f59e0b; background: #fffbeb; }
+    .first-fix-card.ready { border-color: #22c55e; background: #f0fdf4; }
+    .first-fix-head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; font-size: .86rem; }
+    .fix-tag { font-size: .7rem; font-weight: 800; text-transform: uppercase; padding: .1rem .4rem; border-radius: 999px; background: #fef3c7; border: 1px solid #f59e0b; color: #92400e; }
+    .more-fixes { margin-left: auto; font-size: .74rem; font-weight: 700; color: #92400e; }
+    .fix-reason { margin: 0; font-size: .8rem; color: #1e293b; line-height: 1.3; }
+    .inline-link-btn { min-height: 32px; padding: .15rem .45rem; border: 0; background: transparent; color: #1d4ed8; text-decoration: underline; font-size: .8rem; font-weight: 700; cursor: pointer; }
+
     .glance-card, .judgment-card, .ebay-gap-box { padding: .75rem; border-radius: .6rem; border: 1px solid #cbd5e1; background: #f8fafc; display: grid; gap: .5rem; }
     .judgment-card { background: #fffbeb; border-color: #fcd34d; }
     .ebay-gap-box { background: #f8fafc; font-size: .88rem; }
     .ebay-gap-box ul { margin: 0; padding-inline-start: 1.2rem; }
     .call-list { display: grid; gap: .5rem; }
     .call-item { background: #ffffff; border: 1px solid #fde68a; border-radius: .5rem; padding: .55rem; display: grid; gap: .35rem; }
-    .call-header, .call-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
-    .chip-btn { min-height: 40px; padding: .35rem .75rem; border-radius: 999px; border: 1px solid #b45309; background: #fef3c7; color: #78350f; font-weight: 700; font-size: .85rem; cursor: pointer; }
+    .call-header, .call-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+    .chip-btn { min-height: 36px; padding: .28rem .65rem; border-radius: 999px; border: 1px solid #b45309; background: #fef3c7; color: #78350f; font-weight: 700; font-size: .82rem; cursor: pointer; }
+    .chip-btn.ghost-chip { border-color: #94a3b8; background: #ffffff; color: #334155; }
     .tag-line { margin: 0; font-size: .85rem; overflow-wrap: anywhere; }
     .review-issues, .draft-steps { padding-inline-start: 1.4rem; }
     .review-issues { list-style: disc; }
